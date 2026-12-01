@@ -4,9 +4,8 @@ import {
   Music,
   Timer,
 } from 'lucide-react-native';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
-  Alert,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -18,11 +17,8 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
-import ViewShot, { captureRef } from 'react-native-view-shot';
 
-import { setLockscreenWallpaper } from '@/modules/lockscreen-wallpaper';
 import { AiLessonAnalyzer } from './components/AiLessonAnalyzer';
-import { CyberJuryLockscreen } from './components/CyberJuryLockscreen';
 import { PracticeLog } from './components/PracticeLog';
 import { PracticeStopwatch } from './components/PracticeStopwatch';
 import { RollingConsistencyCard } from './components/RollingConsistencyCard';
@@ -58,95 +54,19 @@ function MainApp() {
   );
   const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
 
-  // Off-screen ViewShot reference for generating the 1344x2992 wallpaper bitmap
-  const lockscreenRef = useRef<any>(null);
-
-  // 1. Calculate today's completed practice minutes for Voice
-  const todayPracticeMinutes = useMemo(() => {
-    try {
-      const todayStr = new Date().toISOString().split('T')[0];
-      const sessions = db.getPracticeSessions(DEFAULT_INSTRUMENT_IDS.VOICE);
-      const todaySessions = sessions.filter((s) => s.started_at.startsWith(todayStr));
-      return Math.floor(
-        todaySessions.reduce((acc, s) => acc + s.duration_seconds, 0) / 60
-      );
-    } catch (e) {
-      console.error('[LOCKSCREEN PRACTICE CALC ERROR]:', e);
-      return 0;
-    }
-  }, [refreshTrigger]);
-
-  // 2. Query 7-day rolling qualifying days (>= 5 min sessions)
-  const rollingConsistencyDays = useMemo(() => {
-    try {
-      const stats = db.getRolling7DayStats(DEFAULT_INSTRUMENT_IDS.VOICE);
-      return stats.daysPracticed;
-    } catch (e) {
-      console.error('[LOCKSCREEN ROLLING CALC ERROR]:', e);
-      return 0;
-    }
-  }, [refreshTrigger]);
-
   const activeInstrument =
     instruments.find((i) => i.instrument_id === activeInstrumentId) ||
     instruments[0] ||
     FALLBACK_INSTRUMENT;
 
-  // Capture off-screen HUD and apply directly to Android Lock Screen
-  const captureLockscreenWallpaper = async (showAlert = false) => {
-    try {
-      if (!lockscreenRef.current) {
-        console.warn('[WALLPAPER] Ref is null, canvas not ready.');
-        return;
-      }
-
-      const uri = await captureRef(lockscreenRef, {
-        format: 'png',
-        quality: 1.0,
-      });
-
-      await setLockscreenWallpaper(uri);
-      console.log('[LOCKSCREEN APPLIED]: Updated Pixel lock screen directly.');
-
-      if (showAlert) {
-        Alert.alert(
-          'Lock Screen Updated!',
-          'Your Pixel lock screen wallpaper has been updated.'
-        );
-      }
-    } catch (err: any) {
-      console.error('[LOCKSCREEN CAPTURE ERROR]:', err);
-      if (showAlert) {
-        Alert.alert('Lockscreen Error', err?.message || String(err));
-      }
-    }
-  };
-
-// Triggered when a qualifying practice session is saved ("Stop Practice") or tags update
   const handleDataChanged = () => {
     try {
       setInstruments(db.getInstruments());
       setRefreshTrigger((prev) => prev + 1);
-
-      // Give React one tick to render updated SQLite stats to the off-screen HUD
-      setTimeout(() => {
-        captureLockscreenWallpaper(false);
-      }, 600);
     } catch (err) {
       console.error('[REFRESH ERROR]:', err);
     }
   };
-
-  // Sync practice sessions & active tags from Supabase on app launch (without re-rendering wallpaper)
-  useEffect(() => {
-    Promise.all([
-      db.syncPracticeSessionsFromCloud(),
-      db.syncTagsFromCloud(),
-    ]).then(() => {
-      setInstruments(db.getInstruments());
-      setRefreshTrigger((prev) => prev + 1);
-    });
-  }, []);
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
@@ -154,23 +74,14 @@ function MainApp() {
 
       {/* Header & Instrument Selector */}
       <View style={styles.header}>
-        <View style={styles.headerTopRow}>
-          <View style={styles.brandingRow}>
-            <View style={styles.appIconCircle}>
-              <Music size={16} color="#ffffff" />
-            </View>
-            <View>
-              <Text style={styles.headerTitle}>Cantabile</Text>
-              <Text style={styles.headerSubtitle}>Perpetual Cadence Practice</Text>
-            </View>
+        <View style={styles.brandingRow}>
+          <View style={styles.appIconCircle}>
+            <Music size={16} color="#ffffff" />
           </View>
-
-          <TouchableOpacity
-            onPress={() => captureLockscreenWallpaper(true)}
-            style={styles.syncButton}
-          >
-            <Text style={styles.syncButtonText}>⚡ Sync Lockscreen</Text>
-          </TouchableOpacity>
+          <View>
+            <Text style={styles.headerTitle}>Cantabile</Text>
+            <Text style={styles.headerSubtitle}>Perpetual Cadence Practice</Text>
+          </View>
         </View>
 
         <ScrollView
@@ -211,9 +122,8 @@ function MainApp() {
           <ScrollView contentContainerStyle={styles.scrollContent}>
             <PracticeStopwatch
               activeInstrument={activeInstrument}
-              refreshKey={refreshTrigger}
               onSessionSaved={handleDataChanged}
-          />
+            />
           </ScrollView>
         </View>
 
@@ -302,19 +212,6 @@ function MainApp() {
           </Text>
         </TouchableOpacity>
       </View>
-
-      {/* Off-screen ViewShot container for Pixel 8 Pro Lock Screen Generation */}
-      <View pointerEvents="none" style={styles.offscreenContainer}>
-        <ViewShot
-          ref={lockscreenRef}
-          options={{ format: 'png', quality: 1.0, width: 1344, height: 2992 }}
-        >
-          <CyberJuryLockscreen
-            todayPracticeMinutes={todayPracticeMinutes}
-            rollingConsistencyDays={rollingConsistencyDays}
-          />
-        </ViewShot>
-      </View>
     </View>
   );
 }
@@ -339,11 +236,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#251b3d',
   },
-  headerTopRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
   brandingRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -365,19 +257,6 @@ const styles = StyleSheet.create({
   headerSubtitle: {
     fontSize: 12,
     color: '#9ca3af',
-  },
-  syncButton: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: 8,
-    backgroundColor: '#4c1d95',
-    borderWidth: 1,
-    borderColor: '#7c3aed',
-  },
-  syncButtonText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: 'bold',
   },
   instrumentBar: {
     marginTop: 14,
@@ -442,13 +321,5 @@ const styles = StyleSheet.create({
   navLabelActive: {
     color: '#a78bfa',
     fontWeight: '700',
-  },
-  offscreenContainer: {
-    position: 'absolute',
-    left: -9999,
-    top: 0,
-    width: 1344,
-    height: 2992,
-    opacity: 1,
   },
 });
