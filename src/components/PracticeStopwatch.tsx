@@ -1,5 +1,5 @@
 import { Award, Play, Square } from 'lucide-react-native';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   FlatList,
@@ -24,29 +24,43 @@ export function PracticeStopwatch({
 }: PracticeStopwatchProps) {
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [availableTags, setAvailableTags] = useState<DimTag[]>([]);
-  const [activeTagIds, setActiveTagIds] = useState<Set<string>>(new Set());
+  const scopeKey = `${activeInstrument.user_id}:${activeInstrument.instrument_id}`;
+  const [tagSelection, setTagSelection] = useState<{ scopeKey: string; ids: Set<string> } | null>(
+    null
+  );
 
   // Timestamp anchor for drift-free delta math
   const startedAtRef = useRef<number | null>(null);
 
-// Load active tags for the selected instrument (and refresh when cloud sync or tag approvals run)
-  useEffect(() => {
+  // Load active tags synchronously for the selected user/instrument
+  const availableTags: DimTag[] = useMemo(() => {
     try {
-      const tags = db.getTagsForInstrument(activeInstrument.instrument_id);
-      setAvailableTags(tags);
-
-      // Default selection: select 'Warm Up' segment on initial load if none selected yet
-      const warmUpTag = tags.find(
-        (t) => t.tag_name.toLowerCase() === 'warm up' && t.tag_type === 'Session Segment'
+      void refreshKey;
+      return db.getTagsForInstrument(
+        activeInstrument.instrument_id,
+        false,
+        activeInstrument.user_id
       );
-      if (warmUpTag && activeTagIds.size === 0) {
-        setActiveTagIds(new Set([warmUpTag.tag_id]));
-      }
     } catch (err) {
       console.error('[LOAD TAGS ERROR]:', err);
+      return [];
     }
-  }, [activeInstrument.instrument_id, refreshKey]);
+  }, [activeInstrument.instrument_id, activeInstrument.user_id, refreshKey]);
+
+  const warmUpTag = useMemo(
+    () =>
+      availableTags.find(
+        (t) => t.tag_name.toLowerCase() === 'warm up' && t.tag_type === 'Session Segment'
+      ),
+    [availableTags]
+  );
+
+  const activeTagIds = useMemo(() => {
+    if (tagSelection && tagSelection.scopeKey === scopeKey) {
+      return tagSelection.ids;
+    }
+    return warmUpTag ? new Set([warmUpTag.tag_id]) : new Set<string>();
+  }, [tagSelection, scopeKey, warmUpTag]);
 
   // AppState listener: Recalculate exact delta whenever app returns from background / sleep
   useEffect(() => {
@@ -100,6 +114,7 @@ export function PracticeStopwatch({
 
       try {
         db.recordSession({
+          user_id: activeInstrument.user_id,
           instrument_id: activeInstrument.instrument_id,
           started_at: startedIso,
           ended_at: endedIso,
@@ -118,14 +133,20 @@ export function PracticeStopwatch({
   };
 
   const toggleTag = (tagId: string) => {
-    setActiveTagIds((prev) => {
-      const next = new Set(prev);
+    setTagSelection((prev) => {
+      const base =
+        prev && prev.scopeKey === scopeKey
+          ? prev.ids
+          : warmUpTag
+            ? new Set([warmUpTag.tag_id])
+            : new Set<string>();
+      const next = new Set(base);
       if (next.has(tagId)) {
         next.delete(tagId);
       } else {
         next.add(tagId);
       }
-      return next;
+      return { scopeKey, ids: next };
     });
   };
 

@@ -2,15 +2,11 @@
   "expo": {
     "name": "Perpetual Cadence",
     "slug": "Perpetuum",
+    "scheme": "perpetualcadence",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "userInterfaceStyle": "dark",
-    "splash": {
-      "image": "./assets/images/icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#0f0a1e"
-    },
     "android": {
       "package": "com.nomikkh.cantabile",
       "adaptiveIcon": {
@@ -21,7 +17,20 @@
         "android.permission.SET_WALLPAPER"
       ]
     },
-    "plugins": [],
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#0f0a1e"
+        }
+      ],
+      "expo-router",
+      "expo-sqlite",
+      "expo-web-browser"
+    ],
     "extra": {
       "eas": {
         "projectId": "30ebc57c-987a-437c-9901-33b65ff013f8"

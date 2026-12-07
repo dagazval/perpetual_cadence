@@ -1,6 +1,0 @@
-{
-  "name": "Cantabile - Vocal & Music Practice Tracker",
-  "description": "Offline-first, low-friction music practice tracker and AI lesson analysis mobile app for contemporary music students.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

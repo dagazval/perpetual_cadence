@@ -1,34 +1,55 @@
 /**
  * Cantabile - Native SQLite Dimensional Storage Engine
- * Strict Kimball-style Star Schema Implementation via expo-sqlite
+ * Multi-User Kimball-style Star Schema Implementation via expo-sqlite
  */
 import * as SQLite from 'expo-sqlite';
 
-import { supabase } from '../services/supabaseClient'; // ensure supabase client is imported
+import { supabase } from '../services/supabaseClient';
 
+export interface GlobalInstrument {
+  instrument_id: string;
+  name: string;
+  family: string | null;
+  created_at: string;
+}
+
+export interface UserInstrumentState {
+  user_id: string;
+  instrument_id: string;
+  target_days_rolling_week: number;
+  current_xp: number;
+  current_level: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Joined per-user instrument view combining dim_instruments + user_instrument_state */
 export interface DimInstrument {
   instrument_id: string;
   user_id: string;
   name: string;
+  family?: string | null;
   target_days_rolling_week: number;
   current_xp: number;
   current_level: number;
+  is_active?: boolean;
   created_at: string;
 }
 
 export interface DimRepertoire {
-  repertoire_id: string; // UUID primary key
-  user_id: string;       // Foreign key / user attribution
-  instrument_id: string; // Foreign key referencing dim_instruments
+  repertoire_id: string;
+  user_id: string;
+  instrument_id: string;
   title: string;
   composer_arranger: string;
-  is_active: boolean;    // Only active pieces display on the lock screen
+  is_active: boolean;
   created_at: string;
 }
 
 export interface DimTag {
   tag_id: string;
-  user_id: string;
+  user_id: string | null;
   instrument_id: string;
   tag_name: string;
   tag_type: 'Session Segment' | 'Technique Focus';
@@ -70,6 +91,7 @@ export interface FactLessonSummary {
 
 export interface FactTeacherComment {
   comment_id: string;
+  user_id: string;
   lesson_id: string;
   instrument_id: string;
   card_category: string;
@@ -92,16 +114,13 @@ export interface PracticeSessionWithTags extends FactPracticeSession {
   tags?: DimTag[];
 }
 
-export const CURRENT_USER_ID = '00000000-0000-0000-0000-000000000001';
-
-// Pre-defined UUIDs conforming to Supabase PostgreSQL constraints
+// Pre-defined UUIDs conforming to Supabase PostgreSQL global dim_instruments catalog
 export const DEFAULT_INSTRUMENT_IDS = {
   VOICE: '0fdab669-702b-42cc-88c3-044d5842b9a2',
   PIANO: '201b6d93-7f20-4f47-92b1-cbdb5efc578d',
-  OBOE:  'f5a46c7f-c600-433d-9430-ba9f224c8d0d',
+  OBOE: 'f5a46c7f-c600-433d-9430-ba9f224c8d0d',
 };
 
-// Open native SQLite database file on device
 const sqliteDb = SQLite.openDatabaseSync('cantabile_v2.db');
 
 // Pure JS RFC 4122 v4 UUID generator (Hermes / React Native safe)
@@ -115,120 +134,38 @@ export function generateUUID(): string {
 
 export class CantabileDatabase {
   private db: SQLite.SQLiteDatabase;
+  private activeUserId: string | null = null;
 
   constructor() {
     this.db = sqliteDb;
     this.initDatabase();
   }
 
-public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void> {
-    try {
-      let query = supabase.from('fact_practice_sessions').select('*');
-      if (instrumentId) {
-        query = query.eq('instrument_id', instrumentId);
-      }
-
-      const { data, error } = await query;
-      if (error) {
-        console.error('[SUPABASE RESTORE ERROR]:', error.message);
-        return;
-      }
-
-      if (data && data.length > 0) {
-        for (const row of data) {
-          // INSERT OR IGNORE avoids duplicates if rows already exist locally
-          this.db.runSync(
-            `INSERT OR IGNORE INTO fact_practice_sessions 
-              (session_id, user_id, instrument_id, started_at, ended_at, duration_seconds, xp_earned, counts_for_streak, sync_status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?);`,
-            [
-              row.session_id,
-              row.user_id || CURRENT_USER_ID,
-              row.instrument_id,
-              row.started_at,
-              row.ended_at,
-              row.duration_seconds,
-              row.xp_earned ?? (Math.floor(row.duration_seconds / 60) * 10),
-              row.counts_for_streak ? 1 : 0,
-              row.created_at || new Date().toISOString(),
-            ]
-          );
-        }
-        console.log(`[LOCAL RECONCILIATION]: Synced ${data.length} session(s) from Supabase.`);
-      }
-    } catch (err) {
-      console.error('[CLOUD SYNC EXCEPTION]:', err);
-    }
+  public setActiveUserId(userId: string | null): void {
+    this.activeUserId = userId;
   }
 
-  public async syncTagsFromCloud(): Promise<void> {
-    try {
-      // 1. Ensure local dim_instruments matches Supabase UUIDs first
-      const { data: cloudInstruments } = await supabase
-        .from('dim_instruments')
-        .select('*');
-
-      if (cloudInstruments && cloudInstruments.length > 0) {
-        for (const inst of cloudInstruments) {
-          this.db.runSync(
-            `INSERT OR IGNORE INTO dim_instruments 
-              (instrument_id, user_id, name, target_days_rolling_week, current_xp, current_level, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?);`,
-            [
-              inst.instrument_id,
-              inst.user_id || CURRENT_USER_ID,
-              inst.name,
-              inst.target_days_rolling_week ?? 4,
-              inst.current_xp ?? 0,
-              inst.current_level ?? 1,
-              inst.created_at || new Date().toISOString(),
-            ]
-          );
-        }
-      }
-
-      // 2. Pull active tags from Supabase
-      const { data, error } = await supabase
-        .from('dim_tags')
-        .select('*')
-        .eq('status', 'active');
-
-      if (error) {
-        console.error('[SUPABASE TAG RESTORE ERROR]:', error.message);
-        return;
-      }
-
-      if (data && data.length > 0) {
-        for (const row of data) {
-          const existing = this.db.getFirstSync<{ tag_id: string }>(
-            `SELECT tag_id FROM dim_tags WHERE instrument_id = ? AND lower(trim(tag_name)) = lower(?);`,
-            [row.instrument_id, row.tag_name.trim()]
-          );
-
-          if (!existing) {
-            this.db.runSync(
-              `INSERT OR IGNORE INTO dim_tags 
-                (tag_id, user_id, instrument_id, tag_name, tag_type, status, source, created_at)
-               VALUES (?, ?, ?, ?, ?, 'active', ?, ?);`,
-              [
-                row.tag_id,
-                row.user_id || CURRENT_USER_ID,
-                row.instrument_id,
-                row.tag_name.trim(),
-                row.tag_type || 'Technique Focus',
-                row.source || 'lesson_extracted',
-                row.created_at || new Date().toISOString(),
-              ]
-            );
-          }
-        }
-        console.log(`[LOCAL RECONCILIATION]: Synced ${data.length} active tag(s) from Supabase.`);
-      }
-    } catch (err) {
-      console.error('[CLOUD TAG SYNC EXCEPTION]:', err);
-    }
+  public getActiveUserId(): string | null {
+    return this.activeUserId;
   }
-  
+
+  private resolveUserId(userId?: string): string | null {
+    return userId ?? this.activeUserId;
+  }
+
+  private requireUserId(userId?: string): string {
+    const uid = this.resolveUserId(userId);
+    if (!uid) {
+      throw new Error('Cannot perform user-scoped database operation without an authenticated user_id.');
+    }
+    return uid;
+  }
+
+  private hasColumn(tableName: string, columnName: string): boolean {
+    const columns = this.db.getAllSync<{ name: string }>(`PRAGMA table_info(${tableName});`);
+    return columns.some((col) => col.name === columnName);
+  }
+
   private initDatabase(): void {
     try {
       this.db.execSync(`
@@ -237,12 +174,21 @@ public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void>
 
         CREATE TABLE IF NOT EXISTS dim_instruments (
           instrument_id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL,
           name TEXT NOT NULL UNIQUE,
+          family TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_instrument_state (
+          user_id TEXT NOT NULL,
+          instrument_id TEXT NOT NULL REFERENCES dim_instruments(instrument_id) ON DELETE CASCADE,
           target_days_rolling_week INTEGER NOT NULL DEFAULT 4,
           current_xp INTEGER NOT NULL DEFAULT 0,
           current_level INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, instrument_id)
         );
 
         CREATE TABLE IF NOT EXISTS dim_repertoire (
@@ -257,7 +203,7 @@ public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void>
 
         CREATE TABLE IF NOT EXISTS dim_tags (
           tag_id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL,
+          user_id TEXT,
           instrument_id TEXT NOT NULL REFERENCES dim_instruments(instrument_id) ON DELETE CASCADE,
           tag_name TEXT NOT NULL,
           tag_type TEXT NOT NULL,
@@ -300,6 +246,7 @@ public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void>
 
         CREATE TABLE IF NOT EXISTS fact_teacher_comments (
           comment_id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT '',
           lesson_id TEXT REFERENCES fact_lesson_summaries(lesson_id) ON DELETE CASCADE,
           instrument_id TEXT NOT NULL REFERENCES dim_instruments(instrument_id) ON DELETE CASCADE,
           card_category TEXT NOT NULL,
@@ -313,144 +260,519 @@ public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void>
           user_id TEXT PRIMARY KEY,
           plan_tier TEXT NOT NULL DEFAULT 'beta_free',
           lessons_processed_this_month INTEGER NOT NULL DEFAULT 0,
-          max_lessons_per_month INTEGER NOT NULL DEFAULT 10,
+          max_lessons_per_month INTEGER NOT NULL DEFAULT 4,
           billing_cycle_anchor TEXT NOT NULL
         );
       `);
 
-      // Seed Default Instruments with valid UUIDs
+      // Migrate legacy single-tenant dim_instruments table if user_id column still exists on device
+      if (this.hasColumn('dim_instruments', 'user_id')) {
+        this.db.execSync(`
+          PRAGMA foreign_keys = OFF;
+          BEGIN TRANSACTION;
+          CREATE TABLE dim_instruments_new (
+            instrument_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            family TEXT,
+            created_at TEXT NOT NULL
+          );
+          INSERT OR IGNORE INTO dim_instruments_new (instrument_id, name, family, created_at)
+          SELECT instrument_id, name, NULL, created_at FROM dim_instruments;
+          DROP TABLE dim_instruments;
+          ALTER TABLE dim_instruments_new RENAME TO dim_instruments;
+          COMMIT;
+          PRAGMA foreign_keys = ON;
+        `);
+      }
+
+      // Ensure legacy fact_teacher_comments has user_id column
+      if (!this.hasColumn('fact_teacher_comments', 'user_id')) {
+        this.db.execSync(
+          `ALTER TABLE fact_teacher_comments ADD COLUMN user_id TEXT NOT NULL DEFAULT '';`
+        );
+      }
+
+      // Seed global instrument catalog (non-user-specific)
       const nowIso = new Date().toISOString();
       this.db.runSync(
-        `INSERT OR IGNORE INTO dim_instruments (instrument_id, user_id, name, target_days_rolling_week, current_xp, current_level, created_at)
-         VALUES 
-           (?, ?, 'Voice', 4, 320, 1, ?),
-           (?, ?, 'Piano', 3, 150, 1, ?),
-           (?, ?, 'Oboe', 3, 90, 1, ?);`,
-        [
-          DEFAULT_INSTRUMENT_IDS.VOICE, CURRENT_USER_ID, nowIso,
-          DEFAULT_INSTRUMENT_IDS.PIANO, CURRENT_USER_ID, nowIso,
-          DEFAULT_INSTRUMENT_IDS.OBOE, CURRENT_USER_ID, nowIso
-        ]
-      );
-
-      // Seed Default Tags linked to UUIDs
-      this.db.runSync(
-        `INSERT OR IGNORE INTO dim_tags (tag_id, user_id, instrument_id, tag_name, tag_type, status, source, created_at)
+        `INSERT OR IGNORE INTO dim_instruments (instrument_id, name, family, created_at)
          VALUES
-           ('tag-v-seg-1', ?, ?, 'Warm Up', 'Session Segment', 'active', 'user', ?),
-           ('tag-v-seg-2', ?, ?, 'Exercises', 'Session Segment', 'active', 'user', ?),
-           ('tag-v-seg-3', ?, ?, 'Repertoire', 'Session Segment', 'active', 'user', ?),
-           ('tag-v-tech-1', ?, ?, 'Mid-Range Crackle', 'Technique Focus', 'active', 'lesson_extracted', ?),
-           ('tag-p-seg-1', ?, ?, 'Warm Up', 'Session Segment', 'active', 'user', ?),
-           ('tag-p-tech-1', ?, ?, 'Hanon Drills', 'Technique Focus', 'active', 'user', ?),
-           ('tag-o-seg-1', ?, ?, 'Warm Up', 'Session Segment', 'active', 'user', ?),
-           ('tag-o-tech-1', ?, ?, 'Long Tones', 'Technique Focus', 'active', 'user', ?);`,
+           (?, 'Voice', 'Vocal', ?),
+           (?, 'Piano', 'Keyboard', ?),
+           (?, 'Oboe', 'Woodwind', ?);`,
         [
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.PIANO, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.PIANO, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.OBOE, nowIso,
-          CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.OBOE, nowIso,
+          DEFAULT_INSTRUMENT_IDS.VOICE,
+          nowIso,
+          DEFAULT_INSTRUMENT_IDS.PIANO,
+          nowIso,
+          DEFAULT_INSTRUMENT_IDS.OBOE,
+          nowIso,
         ]
-      );
-
-      // Seed Default Repertoire for Voice Jury
-        this.db.runSync(
-          `INSERT OR IGNORE INTO dim_repertoire (
-            repertoire_id, user_id, instrument_id, title, composer_arranger, is_active, created_at
-          ) VALUES 
-            ('rep-voice-001', ?, ?, 'I Feel The Earth Move', 'Carole King', 1, ?),
-            ('rep-voice-002', ?, ?, 'Lesson 3 - Intervals of the Sixth', 'Nicola Vaccai', 1, ?),
-            ('rep-voice-003', ?, ?, 'Shenandoah', 'arr. Jay Althouse', 1, ?);`,
-          [
-            CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-            CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-            CURRENT_USER_ID, DEFAULT_INSTRUMENT_IDS.VOICE, nowIso,
-          ]
-        );
-
-      // Seed Default Quota
-      this.db.runSync(
-        `INSERT OR IGNORE INTO user_quotas (user_id, plan_tier, lessons_processed_this_month, max_lessons_per_month, billing_cycle_anchor)
-         VALUES (?, 'beta_free', 0, 10, ?);`,
-        [CURRENT_USER_ID, nowIso.slice(0, 10)]
       );
     } catch (err) {
       console.error('[CRITICAL SQLITE INIT CRASH]:', err);
     }
   }
 
-  // Dimension: Instruments
-  public getInstruments(): DimInstrument[] {
+  /** Wipes all user-scoped local SQLite rows on sign-out while preserving global dim_instruments catalog */
+  public clearLocalCache(): void {
+    this.db.withTransactionSync(() => {
+      this.db.runSync(`DELETE FROM bridge_session_tags;`);
+      this.db.runSync(`DELETE FROM fact_practice_sessions;`);
+      this.db.runSync(`DELETE FROM fact_teacher_comments;`);
+      this.db.runSync(`DELETE FROM fact_lesson_summaries;`);
+      this.db.runSync(`DELETE FROM user_instrument_state;`);
+      this.db.runSync(`DELETE FROM dim_repertoire;`);
+      this.db.runSync(`DELETE FROM dim_tags;`);
+      this.db.runSync(`DELETE FROM user_quotas;`);
+    });
+    this.activeUserId = null;
+  }
+
+  /** Hydrates global dim_instruments and user_instrument_state from Supabase for the active user */
+  public async syncInstrumentsAndStateFromCloud(userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
     try {
-      const rows = this.db.getAllSync<DimInstrument>('SELECT * FROM dim_instruments ORDER BY created_at ASC;');
-      // Deduplicate instruments defensively
+      const { data: cloudInstruments, error: instErr } = await supabase
+        .from('dim_instruments')
+        .select('*');
+
+      if (instErr) {
+        console.error('[SUPABASE INSTRUMENT SYNC ERROR]:', instErr.message);
+        return;
+      }
+
+      if (cloudInstruments && cloudInstruments.length > 0) {
+        this.db.withTransactionSync(() => {
+          for (const inst of cloudInstruments) {
+            this.db.runSync(
+              `INSERT INTO dim_instruments (instrument_id, name, family, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(instrument_id) DO UPDATE SET
+                 name = excluded.name,
+                 family = excluded.family;`,
+              [
+                inst.instrument_id,
+                inst.name,
+                inst.family ?? null,
+                inst.created_at || new Date().toISOString(),
+              ]
+            );
+          }
+        });
+      }
+
+      const { data: cloudStates, error: stateErr } = await supabase
+        .from('user_instrument_state')
+        .select('*')
+        .eq('user_id', uid);
+
+      if (stateErr) {
+        console.error('[SUPABASE INSTRUMENT STATE SYNC ERROR]:', stateErr.message);
+        return;
+      }
+
+      if (cloudStates && cloudStates.length > 0) {
+        const nowIso = new Date().toISOString();
+        this.db.withTransactionSync(() => {
+          for (const st of cloudStates) {
+            this.db.runSync(
+              `INSERT INTO user_instrument_state (
+                user_id, instrument_id, target_days_rolling_week,
+                current_xp, current_level, is_active, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(user_id, instrument_id) DO UPDATE SET
+                target_days_rolling_week = excluded.target_days_rolling_week,
+                current_xp = excluded.current_xp,
+                current_level = excluded.current_level,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at;`,
+              [
+                st.user_id,
+                st.instrument_id,
+                st.target_days_rolling_week ?? 4,
+                st.current_xp ?? 0,
+                st.current_level ?? 1,
+                st.is_active === false ? 0 : 1,
+                st.created_at || nowIso,
+                st.updated_at || nowIso,
+              ]
+            );
+          }
+        });
+      }
+    } catch (err) {
+      console.error('[CLOUD INSTRUMENT SYNC EXCEPTION]:', err);
+    }
+  }
+
+  public async syncPracticeSessionsFromCloud(instrumentId?: string, userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    try {
+      let query = supabase
+        .from('fact_practice_sessions')
+        .select('*')
+        .eq('user_id', uid);
+
+      if (instrumentId) {
+        query = query.eq('instrument_id', instrumentId);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        console.error('[SUPABASE RESTORE ERROR]:', error.message);
+        return;
+      }
+
+      if (data && data.length > 0) {
+        this.db.withTransactionSync(() => {
+          for (const row of data) {
+            this.db.runSync(
+              `INSERT OR IGNORE INTO fact_practice_sessions
+                (session_id, user_id, instrument_id, started_at, ended_at, duration_seconds, xp_earned, counts_for_streak, sync_status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?);`,
+              [
+                row.session_id,
+                row.user_id,
+                row.instrument_id,
+                row.started_at,
+                row.ended_at,
+                row.duration_seconds,
+                row.xp_earned ?? Math.floor(row.duration_seconds / 60) * 10,
+                row.counts_for_streak ? 1 : 0,
+                row.created_at || new Date().toISOString(),
+              ]
+            );
+          }
+        });
+        console.log(`[LOCAL RECONCILIATION]: Synced ${data.length} session(s) from Supabase.`);
+      }
+
+      // Restore session tag attributions for hydrated sessions
+      const { data: bridgeRows, error: bridgeErr } = await supabase
+        .from('bridge_session_tags')
+        .select('*')
+        .eq('user_id', uid);
+
+      if (!bridgeErr && bridgeRows && bridgeRows.length > 0) {
+        this.db.withTransactionSync(() => {
+          for (const b of bridgeRows) {
+            this.db.runSync(
+              `INSERT OR IGNORE INTO bridge_session_tags (session_id, tag_id, user_id)
+               VALUES (?, ?, ?);`,
+              [b.session_id, b.tag_id, b.user_id]
+            );
+          }
+        });
+      }
+    } catch (err) {
+      console.error('[CLOUD SYNC EXCEPTION]:', err);
+    }
+  }
+
+  public async syncTagsFromCloud(userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    try {
+      await this.syncInstrumentsAndStateFromCloud(uid);
+
+      const { data, error } = await supabase
+        .from('dim_tags')
+        .select('*')
+        .in('status', ['active', 'staged'])
+        .or(`user_id.eq.${uid},user_id.is.null`);
+
+      if (error) {
+        console.error('[SUPABASE TAG RESTORE ERROR]:', error.message);
+        return;
+      }
+
+      if (data && data.length > 0) {
+        this.db.withTransactionSync(() => {
+          for (const row of data) {
+            const rowUserId = row.user_id ?? null;
+            const existing = rowUserId
+              ? this.db.getFirstSync<{ tag_id: string }>(
+                  `SELECT tag_id FROM dim_tags
+                   WHERE user_id = ? AND instrument_id = ? AND lower(trim(tag_name)) = lower(?);`,
+                  [rowUserId, row.instrument_id, row.tag_name.trim()]
+                )
+              : this.db.getFirstSync<{ tag_id: string }>(
+                  `SELECT tag_id FROM dim_tags
+                   WHERE user_id IS NULL AND instrument_id = ? AND lower(trim(tag_name)) = lower(?);`,
+                  [row.instrument_id, row.tag_name.trim()]
+                );
+
+            if (!existing) {
+              this.db.runSync(
+                `INSERT OR IGNORE INTO dim_tags
+                  (tag_id, user_id, instrument_id, tag_name, tag_type, status, source, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+                [
+                  row.tag_id,
+                  rowUserId,
+                  row.instrument_id,
+                  row.tag_name.trim(),
+                  row.tag_type || 'Technique Focus',
+                  row.status || 'active',
+                  row.source || 'lesson_extracted',
+                  row.created_at || new Date().toISOString(),
+                ]
+              );
+            } else {
+              this.db.runSync(
+                `UPDATE dim_tags SET status = ? WHERE tag_id = ?;`,
+                [row.status || 'active', existing.tag_id]
+              );
+            }
+          }
+        });
+        console.log(`[LOCAL RECONCILIATION]: Synced ${data.length} tag(s) from Supabase.`);
+      }
+    } catch (err) {
+      console.error('[CLOUD TAG SYNC EXCEPTION]:', err);
+    }
+  }
+
+  public async syncLessonSummariesFromCloud(userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    try {
+      const { data, error } = await supabase
+        .from('fact_lesson_summaries')
+        .select('*')
+        .eq('user_id', uid)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error('[SUPABASE LESSON RESTORE ERROR]:', error.message);
+        return;
+      }
+
+      if (data && data.length > 0) {
+        this.db.withTransactionSync(() => {
+          for (const row of data) {
+            this.db.runSync(
+              `INSERT OR IGNORE INTO fact_lesson_summaries (
+                lesson_id, user_id, instrument_id, lesson_date,
+                areas_of_growth, wins_and_strengths, technique_mechanics_cues,
+                transcript_text, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+              [
+                row.lesson_id,
+                row.user_id,
+                row.instrument_id,
+                row.lesson_date,
+                typeof row.areas_of_growth === 'string'
+                  ? row.areas_of_growth
+                  : JSON.stringify(row.areas_of_growth ?? []),
+                typeof row.wins_and_strengths === 'string'
+                  ? row.wins_and_strengths
+                  : JSON.stringify(row.wins_and_strengths ?? []),
+                typeof row.technique_mechanics_cues === 'string'
+                  ? row.technique_mechanics_cues
+                  : JSON.stringify(row.technique_mechanics_cues ?? []),
+                row.transcript_text ?? null,
+                row.created_at || new Date().toISOString(),
+              ]
+            );
+          }
+        });
+      }
+    } catch (err) {
+      console.error('[CLOUD LESSON SYNC EXCEPTION]:', err);
+    }
+  }
+
+  public async syncQuotaFromCloud(userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    try {
+      const { data, error } = await supabase
+        .from('user_quotas')
+        .select('*')
+        .eq('user_id', uid)
+        .maybeSingle();
+
+      if (error) {
+        console.error('[SUPABASE QUOTA RESTORE ERROR]:', error.message);
+        return;
+      }
+
+      if (data) {
+        this.db.runSync(
+          `INSERT INTO user_quotas (
+            user_id, plan_tier, lessons_processed_this_month, max_lessons_per_month, billing_cycle_anchor
+          ) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(user_id) DO UPDATE SET
+            plan_tier = excluded.plan_tier,
+            lessons_processed_this_month = excluded.lessons_processed_this_month,
+            max_lessons_per_month = excluded.max_lessons_per_month,
+            billing_cycle_anchor = excluded.billing_cycle_anchor;`,
+          [
+            data.user_id,
+            data.plan_tier || 'beta_free',
+            data.lessons_processed_this_month ?? 0,
+            data.max_lessons_per_month ?? 4,
+            data.billing_cycle_anchor || new Date().toISOString().slice(0, 10),
+          ]
+        );
+      }
+    } catch (err) {
+      console.error('[CLOUD QUOTA SYNC EXCEPTION]:', err);
+    }
+  }
+
+  /** Hydrates all user-scoped tables in FK-safe dependency order */
+  public async syncAllFromCloud(userId?: string): Promise<void> {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    await this.syncTagsFromCloud(uid);
+    await this.syncPracticeSessionsFromCloud(undefined, uid);
+    await this.syncLessonSummariesFromCloud(uid);
+    await this.syncQuotaFromCloud(uid);
+  }
+
+  // Dimension: Instruments (joined with user_instrument_state)
+  public getInstruments(userId?: string): DimInstrument[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
+    try {
+      const rows = this.db.getAllSync<any>(
+        `SELECT
+           i.instrument_id,
+           s.user_id,
+           i.name,
+           i.family,
+           s.target_days_rolling_week,
+           s.current_xp,
+           s.current_level,
+           s.is_active,
+           i.created_at
+         FROM user_instrument_state s
+         JOIN dim_instruments i ON s.instrument_id = i.instrument_id
+         WHERE s.user_id = ? AND s.is_active = 1
+         ORDER BY i.created_at ASC;`,
+        [uid]
+      );
+
       const seen = new Set<string>();
-      return rows.filter((inst) => {
-        if (seen.has(inst.instrument_id)) return false;
-        seen.add(inst.instrument_id);
-        return true;
-      });
+      return rows
+        .filter((inst) => {
+          if (seen.has(inst.instrument_id)) return false;
+          seen.add(inst.instrument_id);
+          return true;
+        })
+        .map((inst) => ({
+          ...inst,
+          is_active: Boolean(inst.is_active),
+        }));
     } catch (err) {
       console.error('[DB ERROR getInstruments]:', err);
       return [];
     }
   }
 
-  public getInstrumentById(id: string): DimInstrument | undefined {
+  public getInstrumentById(id: string, userId?: string): DimInstrument | undefined {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return undefined;
+
     try {
-      const row = this.db.getFirstSync<DimInstrument>(
-        'SELECT * FROM dim_instruments WHERE instrument_id = ?;',
-        [id]
+      const row = this.db.getFirstSync<any>(
+        `SELECT
+           i.instrument_id,
+           s.user_id,
+           i.name,
+           i.family,
+           s.target_days_rolling_week,
+           s.current_xp,
+           s.current_level,
+           s.is_active,
+           i.created_at
+         FROM user_instrument_state s
+         JOIN dim_instruments i ON s.instrument_id = i.instrument_id
+         WHERE s.user_id = ? AND s.instrument_id = ?;`,
+        [uid, id]
       );
-      return row ?? undefined;
+      if (!row) return undefined;
+      return {
+        ...row,
+        is_active: Boolean(row.is_active),
+      };
     } catch {
       return undefined;
     }
   }
 
   // Dimension: Tags
-  public getTagsForInstrument(instrumentId: string, includeStaged = false): DimTag[] {
+  public getTagsForInstrument(
+    instrumentId: string,
+    includeStaged = false,
+    userId?: string
+  ): DimTag[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
     try {
       if (includeStaged) {
         return this.db.getAllSync<DimTag>(
-          `SELECT * FROM dim_tags WHERE instrument_id = ? AND status IN ('active', 'staged');`,
-          [instrumentId]
+          `SELECT * FROM dim_tags
+           WHERE (user_id = ? OR user_id IS NULL)
+             AND instrument_id = ?
+             AND status IN ('active', 'staged');`,
+          [uid, instrumentId]
         );
       }
       return this.db.getAllSync<DimTag>(
-        `SELECT * FROM dim_tags WHERE instrument_id = ? AND status = 'active';`,
-        [instrumentId]
+        `SELECT * FROM dim_tags
+         WHERE (user_id = ? OR user_id IS NULL)
+           AND instrument_id = ?
+           AND status = 'active';`,
+        [uid, instrumentId]
       );
     } catch {
       return [];
     }
   }
 
-  public getStagedTags(instrumentId?: string): DimTag[] {
+  public getStagedTags(instrumentId?: string, userId?: string): DimTag[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
     try {
       if (instrumentId) {
         return this.db.getAllSync<DimTag>(
-          `SELECT * FROM dim_tags WHERE instrument_id = ? AND status = 'staged';`,
-          [instrumentId]
+          `SELECT * FROM dim_tags WHERE user_id = ? AND instrument_id = ? AND status = 'staged';`,
+          [uid, instrumentId]
         );
       }
-      return this.db.getAllSync<DimTag>(`SELECT * FROM dim_tags WHERE status = 'staged';`);
+      return this.db.getAllSync<DimTag>(
+        `SELECT * FROM dim_tags WHERE user_id = ? AND status = 'staged';`,
+        [uid]
+      );
     } catch {
       return [];
     }
   }
 
-  public addTag(tag: Omit<DimTag, 'tag_id' | 'created_at'>): DimTag {
+  public addTag(tag: Omit<DimTag, 'tag_id' | 'created_at' | 'user_id'> & { user_id?: string }): DimTag {
+    const uid = this.requireUserId(tag.user_id);
     const words = tag.tag_name.trim().split(/\s+/);
     if (words.length > 2) throw new Error('Tag name must not exceed 2 words');
 
     const newTag: DimTag = {
       ...tag,
-      tag_id: `tag-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      user_id: uid,
+      tag_id: generateUUID(),
       created_at: new Date().toISOString(),
     };
 
@@ -472,134 +794,151 @@ public async syncPracticeSessionsFromCloud(instrumentId?: string): Promise<void>
     return newTag;
   }
 
-public approveStagedTag(tagId: string): void {
-    // 1. Retrieve the tag details BEFORE altering local state
-    const tag = this.db.getFirstSync<DimTag>(`SELECT * FROM dim_tags WHERE tag_id = ?;`, [tagId]);
+  public approveStagedTag(tagId: string, userId?: string): void {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
 
-    // 2. Update local SQLite
-    this.db.runSync(`UPDATE dim_tags SET status = 'active' WHERE tag_id = ?;`, [tagId]);
+    const tag = this.db.getFirstSync<DimTag>(
+      `SELECT * FROM dim_tags WHERE tag_id = ? AND user_id = ?;`,
+      [tagId, uid]
+    );
 
-    // 3. Update Supabase Cloud
+    this.db.runSync(
+      `UPDATE dim_tags SET status = 'active' WHERE tag_id = ? AND user_id = ?;`,
+      [tagId, uid]
+    );
+
     if (tag) {
       supabase
         .from('dim_tags')
         .update({ status: 'active' })
+        .eq('user_id', uid)
         .eq('instrument_id', tag.instrument_id)
-        .eq('tag_name', tag.tag_name.trim())
+        .ilike('tag_name', tag.tag_name.trim())
         .select()
         .then(({ data, error }) => {
           if (error) {
             console.error('[SUPABASE TAG APPROVE ERROR]:', error.message);
           } else {
-            console.log(`[SUPABASE TAG APPROVE SUCCESS]: Updated ${data?.length || 0} row(s) for "${tag.tag_name}"`);
+            console.log(
+              `[SUPABASE TAG APPROVE SUCCESS]: Updated ${data?.length || 0} row(s) for "${tag.tag_name}"`
+            );
           }
         });
     }
   }
 
-public discardStagedTag(identifier: string, instrumentId?: string): void {
-    // 1. Retrieve the tag BEFORE deleting locally (matching tag_id or tag_name)
+  public discardStagedTag(identifier: string, instrumentId?: string, userId?: string): void {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
     const tag = this.db.getFirstSync<DimTag>(
-      `SELECT * FROM dim_tags WHERE tag_id = ? OR tag_name = ? LIMIT 1;`,
-      [identifier, identifier]
+      `SELECT * FROM dim_tags WHERE user_id = ? AND (tag_id = ? OR tag_name = ?) LIMIT 1;`,
+      [uid, identifier, identifier]
     );
 
     const targetName = tag ? tag.tag_name : identifier;
     const targetInstrument = tag ? tag.instrument_id : instrumentId;
 
-    console.log(`[DISCARD] Found local tag before delete:`, JSON.stringify(tag));
-
-    // 2. Delete locally from SQLite
     this.db.runSync(
-      `DELETE FROM dim_tags WHERE tag_id = ? OR tag_name = ?;`,
-      [identifier, identifier]
+      `DELETE FROM dim_tags WHERE user_id = ? AND (tag_id = ? OR tag_name = ?);`,
+      [uid, identifier, identifier]
     );
 
-    // 3. Delete remotely from Supabase
     let query = supabase
       .from('dim_tags')
       .delete()
+      .eq('user_id', uid)
       .ilike('tag_name', targetName.trim());
 
     if (targetInstrument) {
       query = query.eq('instrument_id', targetInstrument);
     }
 
-    query
-      .select()
-      .then(({ data, error }) => {
-        if (error) {
-          console.error('[SUPABASE TAG DISCARD ERROR]:', error.message);
-        } else {
-          console.log(`[SUPABASE TAG DISCARD SUCCESS]: Deleted ${data?.length || 0} row(s) for "${targetName}"`);
-        }
-      });
+    query.select().then(({ data, error }) => {
+      if (error) {
+        console.error('[SUPABASE TAG DISCARD ERROR]:', error.message);
+      } else {
+        console.log(
+          `[SUPABASE TAG DISCARD SUCCESS]: Deleted ${data?.length || 0} row(s) for "${targetName}"`
+        );
+      }
+    });
   }
 
   // Dimension: Repertoire
-public getActiveRepertoire(instrumentId: string): DimRepertoire[] {
-  try {
-    const rows = this.db.getAllSync<any>(
-      `SELECT * FROM dim_repertoire 
-       WHERE instrument_id = ? AND is_active = 1 
-       ORDER BY created_at ASC;`,
-      [instrumentId]
-    );
-    return rows.map((r) => ({
-      ...r,
-      is_active: Boolean(r.is_active),
-    }));
-  } catch (err) {
-    console.error('[DB ERROR getActiveRepertoire]:', err);
-    return [];
+  public getActiveRepertoire(instrumentId: string, userId?: string): DimRepertoire[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
+    try {
+      const rows = this.db.getAllSync<any>(
+        `SELECT * FROM dim_repertoire
+         WHERE user_id = ? AND instrument_id = ? AND is_active = 1
+         ORDER BY created_at ASC;`,
+        [uid, instrumentId]
+      );
+      return rows.map((r) => ({
+        ...r,
+        is_active: Boolean(r.is_active),
+      }));
+    } catch (err) {
+      console.error('[DB ERROR getActiveRepertoire]:', err);
+      return [];
+    }
   }
-}
 
-public addRepertoire(piece: {
-  instrument_id: string;
-  title: string;
-  composer_arranger: string;
-  is_active?: boolean;
-}): DimRepertoire {
-  const repertoireId = `rep-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-  const nowIso = new Date().toISOString();
-  const isActive = piece.is_active !== undefined ? (piece.is_active ? 1 : 0) : 1;
+  public addRepertoire(piece: {
+    user_id?: string;
+    instrument_id: string;
+    title: string;
+    composer_arranger: string;
+    is_active?: boolean;
+  }): DimRepertoire {
+    const uid = this.requireUserId(piece.user_id);
+    const repertoireId = generateUUID();
+    const nowIso = new Date().toISOString();
+    const isActive = piece.is_active !== undefined ? (piece.is_active ? 1 : 0) : 1;
 
-  this.db.runSync(
-    `INSERT INTO dim_repertoire (
-      repertoire_id, user_id, instrument_id, title, composer_arranger, is_active, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?);`,
-    [
-      repertoireId,
-      CURRENT_USER_ID,
-      piece.instrument_id,
-      piece.title.trim(),
-      piece.composer_arranger.trim(),
-      isActive,
-      nowIso,
-    ]
-  );
+    this.db.runSync(
+      `INSERT INTO dim_repertoire (
+        repertoire_id, user_id, instrument_id, title, composer_arranger, is_active, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?);`,
+      [
+        repertoireId,
+        uid,
+        piece.instrument_id,
+        piece.title.trim(),
+        piece.composer_arranger.trim(),
+        isActive,
+        nowIso,
+      ]
+    );
 
-  return {
-    repertoire_id: repertoireId,
-    user_id: CURRENT_USER_ID,
-    instrument_id: piece.instrument_id,
-    title: piece.title.trim(),
-    composer_arranger: piece.composer_arranger.trim(),
-    is_active: Boolean(isActive),
-    created_at: nowIso,
-  };
-}
+    return {
+      repertoire_id: repertoireId,
+      user_id: uid,
+      instrument_id: piece.instrument_id,
+      title: piece.title.trim(),
+      composer_arranger: piece.composer_arranger.trim(),
+      is_active: Boolean(isActive),
+      created_at: nowIso,
+    };
+  }
 
-public setRepertoireActiveStatus(repertoireId: string, isActive: boolean): void {
-  this.db.runSync(
-    `UPDATE dim_repertoire SET is_active = ? WHERE repertoire_id = ?;`,
-    [isActive ? 1 : 0, repertoireId]
-  );
-}
+  public setRepertoireActiveStatus(repertoireId: string, isActive: boolean, userId?: string): void {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return;
+
+    this.db.runSync(
+      `UPDATE dim_repertoire SET is_active = ? WHERE repertoire_id = ? AND user_id = ?;`,
+      [isActive ? 1 : 0, repertoireId, uid]
+    );
+  }
 
   // Core Fact: Practice Sessions
-public recordSession(data: {
+  public recordSession(data: {
+    user_id?: string;
     instrument_id: string;
     started_at: string;
     ended_at: string;
@@ -610,14 +949,15 @@ public recordSession(data: {
       throw new Error('Session under 300 seconds discarded per low-friction threshold rule.');
     }
 
+    const uid = this.requireUserId(data.user_id);
     const minutes = Math.floor(data.duration_seconds / 60);
     const xpEarned = minutes * 10;
-    const sessionId = generateUUID(); // <-- Valid RFC 4122 UUID for Postgres
+    const sessionId = generateUUID();
     const nowIso = new Date().toISOString();
 
     const session: FactPracticeSession = {
       session_id: sessionId,
-      user_id: CURRENT_USER_ID,
+      user_id: uid,
       instrument_id: data.instrument_id,
       started_at: data.started_at,
       ended_at: data.ended_at,
@@ -627,6 +967,9 @@ public recordSession(data: {
       sync_status: 'pending',
       created_at: nowIso,
     };
+
+    let updatedXp: number | null = null;
+    let updatedLevel: number | null = null;
 
     // 1. Transactional write to local SQLite
     this.db.withTransactionSync(() => {
@@ -654,30 +997,32 @@ public recordSession(data: {
           this.db.runSync(
             `INSERT OR IGNORE INTO bridge_session_tags (session_id, tag_id, user_id)
              VALUES (?, ?, ?);`,
-            [sessionId, tagId, CURRENT_USER_ID]
+            [sessionId, tagId, uid]
           );
         }
       }
 
-      // Update instrument XP and level
-      const inst = this.getInstrumentById(data.instrument_id);
-      if (inst) {
-        const newXp = inst.current_xp + xpEarned;
-        const newLevel = Math.max(1, Math.floor(Math.sqrt(newXp / 100)) + 1);
+      // Update per-user instrument XP and level on user_instrument_state
+      const instState = this.getInstrumentById(data.instrument_id, uid);
+      if (instState) {
+        updatedXp = instState.current_xp + xpEarned;
+        updatedLevel = Math.max(1, Math.floor(Math.sqrt(updatedXp / 100)) + 1);
         this.db.runSync(
-          `UPDATE dim_instruments SET current_xp = ?, current_level = ? WHERE instrument_id = ?;`,
-          [newXp, newLevel, data.instrument_id]
+          `UPDATE user_instrument_state
+           SET current_xp = ?, current_level = ?, updated_at = ?
+           WHERE user_id = ? AND instrument_id = ?;`,
+          [updatedXp, updatedLevel, nowIso, uid, data.instrument_id]
         );
       }
     });
 
-// 2. Dual-write to Supabase (supplying user_id explicitly)
+    // 2. Dual-write to Supabase (practice session, bridge tags, and user_instrument_state)
     try {
       supabase
         .from('fact_practice_sessions')
         .insert({
           session_id: sessionId,
-          user_id: CURRENT_USER_ID,
+          user_id: uid,
           instrument_id: session.instrument_id,
           started_at: session.started_at,
           ended_at: session.ended_at,
@@ -692,50 +1037,85 @@ public recordSession(data: {
           if (error) {
             console.error('[SUPABASE PRACTICE INSERT REJECTED]:', error.message, JSON.stringify(error));
           } else {
+            this.db.runSync(
+              `UPDATE fact_practice_sessions SET sync_status = 'synced' WHERE session_id = ?;`,
+              [sessionId]
+            );
             console.log(`[SUPABASE PRACTICE SYNC SUCCESS]: Saved session ${sessionId}`, inserted);
+
+            if (data.tag_ids && data.tag_ids.length > 0) {
+              supabase
+                .from('bridge_session_tags')
+                .insert(
+                  data.tag_ids.map((tagId) => ({
+                    session_id: sessionId,
+                    tag_id: tagId,
+                    user_id: uid,
+                  }))
+                )
+                .then(({ error: bridgeErr }) => {
+                  if (bridgeErr) {
+                    console.warn('[SUPABASE BRIDGE TAG WARNING]:', bridgeErr.message);
+                  }
+                });
+            }
           }
         });
+
+      if (updatedXp !== null && updatedLevel !== null) {
+        supabase
+          .from('user_instrument_state')
+          .update({
+            current_xp: updatedXp,
+            current_level: updatedLevel,
+            updated_at: nowIso,
+          })
+          .eq('user_id', uid)
+          .eq('instrument_id', data.instrument_id)
+          .then(({ error: stateErr }) => {
+            if (stateErr) {
+              console.warn('[SUPABASE INSTRUMENT STATE UPDATE WARNING]:', stateErr.message);
+            }
+          });
+      }
     } catch (err) {
       console.error('[SUPABASE SYNC DISPATCH FAILED]:', err);
     }
 
     return { session, xpEarned };
   }
-// Inside src/database/schema.ts, within the CantabileDatabase class:
-
-  public resetMonthlyQuota(): void {
-    this.db.runSync(
-      `UPDATE user_quotas 
-       SET lessons_processed_this_month = 0, max_lessons_per_month = 100 
-       WHERE user_id = ?;`,
-      [CURRENT_USER_ID]
-    );
-    console.log('[QUOTA] Local monthly quota reset to 0 / 100.');
-  }
 
   // Practice Log Query
-  public getPracticeSessions(instrumentId?: string, limit = 20): PracticeSessionWithTags[] {
+  public getPracticeSessions(
+    instrumentId?: string,
+    limit = 20,
+    userId?: string
+  ): PracticeSessionWithTags[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
     try {
-      let rows: FactPracticeSession[] = [];
-      if (instrumentId) {
-        rows = this.db.getAllSync<FactPracticeSession>(
-          `SELECT * FROM fact_practice_sessions WHERE instrument_id = ? ORDER BY started_at DESC LIMIT ?;`,
-          [instrumentId, limit]
-        );
-      } else {
-        rows = this.db.getAllSync<FactPracticeSession>(
-          `SELECT * FROM fact_practice_sessions ORDER BY started_at DESC LIMIT ?;`,
-          [limit]
-        );
-      }
+      const rows: FactPracticeSession[] = instrumentId
+        ? this.db.getAllSync<FactPracticeSession>(
+            `SELECT * FROM fact_practice_sessions
+             WHERE user_id = ? AND instrument_id = ?
+             ORDER BY started_at DESC LIMIT ?;`,
+            [uid, instrumentId, limit]
+          )
+        : this.db.getAllSync<FactPracticeSession>(
+            `SELECT * FROM fact_practice_sessions
+             WHERE user_id = ?
+             ORDER BY started_at DESC LIMIT ?;`,
+            [uid, limit]
+          );
 
       return rows.map((session) => {
-        const inst = this.getInstrumentById(session.instrument_id);
+        const inst = this.getInstrumentById(session.instrument_id, uid);
         const tags = this.db.getAllSync<DimTag>(
           `SELECT t.* FROM dim_tags t
            JOIN bridge_session_tags b ON t.tag_id = b.tag_id
-           WHERE b.session_id = ?;`,
-          [session.session_id]
+           WHERE b.session_id = ? AND b.user_id = ?;`,
+          [session.session_id, uid]
         );
 
         return {
@@ -751,27 +1131,41 @@ public recordSession(data: {
   }
 
   // Rolling 7-Day Consistency Query
-  public getRolling7DayStats(instrumentId: string): {
+  public getRolling7DayStats(
+    instrumentId: string,
+    userId?: string
+  ): {
     daysPracticed: number;
     targetDays: number;
     rollingDays: Array<{ dateStr: string; dayLetter: string; isPracticed: boolean; isToday: boolean }>;
   } {
-    const inst = this.getInstrumentById(instrumentId);
+    const uid = this.resolveUserId(userId);
+    const inst = uid ? this.getInstrumentById(instrumentId, uid) : undefined;
     const targetDays = inst?.target_days_rolling_week ?? 4;
+
+    if (!uid) {
+      return { daysPracticed: 0, targetDays, rollingDays: [] };
+    }
 
     try {
       const rows = this.db.getAllSync<{ practice_date: string }>(
         `SELECT DISTINCT substr(started_at, 1, 10) AS practice_date
          FROM fact_practice_sessions
-         WHERE instrument_id = ?
+         WHERE user_id = ?
+           AND instrument_id = ?
            AND duration_seconds >= 300
            AND date(started_at) >= date('now', '-6 days');`,
-        [instrumentId]
+        [uid, instrumentId]
       );
 
       const practicedDatesSet = new Set<string>(rows.map((r) => r.practice_date));
       const dayLabels = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
-      const rollingDays: Array<{ dateStr: string; dayLetter: string; isPracticed: boolean; isToday: boolean }> = [];
+      const rollingDays: Array<{
+        dateStr: string;
+        dayLetter: string;
+        isPracticed: boolean;
+        isToday: boolean;
+      }> = [];
 
       for (let i = 6; i >= 0; i--) {
         const targetDate = new Date();
@@ -829,16 +1223,22 @@ public recordSession(data: {
   }
 
   // Lessons
-  public getLessonSummaries(instrumentId?: string): FactLessonSummary[] {
+  public getLessonSummaries(instrumentId?: string, userId?: string): FactLessonSummary[] {
+    const uid = this.resolveUserId(userId);
+    if (!uid) return [];
+
     try {
       if (instrumentId) {
         return this.db.getAllSync<FactLessonSummary>(
-          `SELECT * FROM fact_lesson_summaries WHERE instrument_id = ? ORDER BY created_at DESC;`,
-          [instrumentId]
+          `SELECT * FROM fact_lesson_summaries
+           WHERE user_id = ? AND instrument_id = ?
+           ORDER BY created_at DESC;`,
+          [uid, instrumentId]
         );
       }
       return this.db.getAllSync<FactLessonSummary>(
-        `SELECT * FROM fact_lesson_summaries ORDER BY created_at DESC;`
+        `SELECT * FROM fact_lesson_summaries WHERE user_id = ? ORDER BY created_at DESC;`,
+        [uid]
       );
     } catch {
       return [];
@@ -847,6 +1247,8 @@ public recordSession(data: {
 
   // Record Lesson Summary & Staged Focus Tags
   public recordLessonSummary(data: {
+    user_id?: string;
+    lesson_id?: string;
     instrument_id: string;
     lesson_date: string;
     areas_of_growth: string[];
@@ -855,12 +1257,13 @@ public recordSession(data: {
     suggested_focus_tags: string[];
     transcript_text?: string;
   }): FactLessonSummary {
-    const lessonId = `lesson-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const uid = this.requireUserId(data.user_id);
+    const lessonId = data.lesson_id || generateUUID();
     const nowIso = new Date().toISOString();
 
     const summary: FactLessonSummary = {
       lesson_id: lessonId,
-      user_id: CURRENT_USER_ID,
+      user_id: uid,
       instrument_id: data.instrument_id,
       lesson_date: data.lesson_date,
       areas_of_growth: JSON.stringify(data.areas_of_growth),
@@ -871,7 +1274,6 @@ public recordSession(data: {
     };
 
     this.db.withTransactionSync(() => {
-      // 1. Insert into fact_lesson_summaries
       this.db.runSync(
         `INSERT INTO fact_lesson_summaries (
           lesson_id, user_id, instrument_id, lesson_date,
@@ -891,9 +1293,6 @@ public recordSession(data: {
         ]
       );
 
-
-
-// 2. Stage suggested focus tags into dim_tags (status = 'staged')
       for (const tagRaw of data.suggested_focus_tags) {
         const trimmed = tagRaw.trim();
         const words = trimmed.split(/\s+/);
@@ -903,31 +1302,32 @@ public recordSession(data: {
           .join(' ');
 
         if (formatted.length > 0) {
-          // >>> PUT THE CHECK RIGHT HERE <<<
           const existing = this.db.getFirstSync<{ tag_id: string }>(
-            `SELECT tag_id FROM dim_tags 
-             WHERE instrument_id = ? AND lower(trim(tag_name)) = lower(?);`,
-            [data.instrument_id, formatted]
+            `SELECT tag_id FROM dim_tags
+             WHERE (user_id = ? OR user_id IS NULL)
+               AND instrument_id = ?
+               AND lower(trim(tag_name)) = lower(?);`,
+            [uid, data.instrument_id, formatted]
           );
 
           if (!existing) {
-            const tagId = `tag-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+            const tagId = generateUUID();
             this.db.runSync(
               `INSERT INTO dim_tags (
                 tag_id, user_id, instrument_id, tag_name, tag_type, status, source, created_at
               ) VALUES (?, ?, ?, ?, 'Technique Focus', 'staged', 'lesson_extracted', ?);`,
-              [tagId, CURRENT_USER_ID, data.instrument_id, formatted, nowIso]
+              [tagId, uid, data.instrument_id, formatted, nowIso]
             );
           }
         }
       }
 
-      // 3. Increment quota
+      // Optimistic local quota increment (cloud quota is enforced by Edge Function)
       this.db.runSync(
-        `UPDATE user_quotas 
-         SET lessons_processed_this_month = lessons_processed_this_month + 1 
+        `UPDATE user_quotas
+         SET lessons_processed_this_month = lessons_processed_this_month + 1
          WHERE user_id = ?;`,
-        [CURRENT_USER_ID]
+        [uid]
       );
     });
 
@@ -935,27 +1335,26 @@ public recordSession(data: {
   }
 
   // Quotas
-  public getQuota(): UserQuota {
+  public getQuota(userId?: string): UserQuota {
+    const uid = this.resolveUserId(userId);
+    const fallback: UserQuota = {
+      user_id: uid || '',
+      plan_tier: 'beta_free',
+      lessons_processed_this_month: 0,
+      max_lessons_per_month: 4,
+      billing_cycle_anchor: new Date().toISOString().slice(0, 10),
+    };
+
+    if (!uid) return fallback;
+
     try {
       const quota = this.db.getFirstSync<UserQuota>(
         `SELECT * FROM user_quotas WHERE user_id = ?;`,
-        [CURRENT_USER_ID]
+        [uid]
       );
-      return quota || {
-        user_id: CURRENT_USER_ID,
-        plan_tier: 'beta_free',
-        lessons_processed_this_month: 0,
-        max_lessons_per_month: 10,
-        billing_cycle_anchor: new Date().toISOString().slice(0, 10),
-      };
+      return quota || fallback;
     } catch {
-      return {
-        user_id: CURRENT_USER_ID,
-        plan_tier: 'beta_free',
-        lessons_processed_this_month: 0,
-        max_lessons_per_month: 10,
-        billing_cycle_anchor: new Date().toISOString().slice(0, 10),
-      };
+      return fallback;
     }
   }
 }

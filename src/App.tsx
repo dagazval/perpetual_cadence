@@ -1,11 +1,15 @@
+import { Session } from '@supabase/supabase-js';
 import {
   BarChart2,
   BookOpen,
+  LogOut,
   Music,
+  RefreshCw,
   Timer,
 } from 'lucide-react-native';
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -19,54 +23,122 @@ import {
 } from 'react-native-safe-area-context';
 
 import { AiLessonAnalyzer } from './components/AiLessonAnalyzer';
+import { AuthScreen } from './components/AuthScreen';
 import { PracticeLog } from './components/PracticeLog';
 import { PracticeStopwatch } from './components/PracticeStopwatch';
 import { RollingConsistencyCard } from './components/RollingConsistencyCard';
 import { db, DEFAULT_INSTRUMENT_IDS, DimInstrument } from './database/schema';
+import { supabase } from './services/supabaseClient';
 
 type ActiveTab = 'practice' | 'progress' | 'lessons';
 
-const FALLBACK_INSTRUMENT: DimInstrument = {
-  instrument_id: DEFAULT_INSTRUMENT_IDS.VOICE,
-  user_id: '00000000-0000-0000-0000-000000000001',
-  name: 'Voice',
-  target_days_rolling_week: 4,
-  current_xp: 320,
-  current_level: 1,
-  created_at: new Date().toISOString(),
-};
+interface MainAppProps {
+  session: Session;
+  onSignOut: () => Promise<void>;
+}
 
-function MainApp() {
+function MainApp({ session, onSignOut }: MainAppProps) {
   const insets = useSafeAreaInsets();
+  const userId = session.user.id;
   const [activeTab, setActiveTab] = useState<ActiveTab>('practice');
   const [instruments, setInstruments] = useState<DimInstrument[]>(() => {
-    try {
-      const list = db.getInstruments();
-      return list && list.length > 0 ? list : [FALLBACK_INSTRUMENT];
-    } catch (err) {
-      console.error('[DB INIT ERROR]:', err);
-      return [FALLBACK_INSTRUMENT];
-    }
+    db.setActiveUserId(userId);
+    return db.getInstruments(userId);
   });
-
+  const [isHydrating, setIsHydrating] = useState<boolean>(false);
+  const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
   const [activeInstrumentId, setActiveInstrumentId] = useState<string>(
     instruments[0]?.instrument_id || DEFAULT_INSTRUMENT_IDS.VOICE
   );
   const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
+  const hydratedUserIdRef = useRef<string | null>(null);
+
+  const hydrateFromCloud = useCallback(async (uid: string) => {
+    setIsHydrating(true);
+    try {
+      db.setActiveUserId(uid);
+      await db.syncAllFromCloud(uid);
+      const updated = db.getInstruments(uid);
+      setInstruments(updated);
+      setActiveInstrumentId((prev) =>
+        updated.some((inst) => inst.instrument_id === prev)
+          ? prev
+          : updated[0]?.instrument_id || DEFAULT_INSTRUMENT_IDS.VOICE
+      );
+      setRefreshTrigger((prev) => prev + 1);
+    } catch (err) {
+      console.error('[CLOUD HYDRATION ERROR]:', err);
+    } finally {
+      setIsHydrating(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (hydratedUserIdRef.current !== userId) {
+      hydratedUserIdRef.current = userId;
+      void hydrateFromCloud(userId);
+    }
+  }, [userId, hydrateFromCloud]);
 
   const activeInstrument =
-    instruments.find((i) => i.instrument_id === activeInstrumentId) ||
-    instruments[0] ||
-    FALLBACK_INSTRUMENT;
+    instruments.find((i) => i.instrument_id === activeInstrumentId) || instruments[0];
 
   const handleDataChanged = () => {
     try {
-      setInstruments(db.getInstruments());
+      setInstruments(db.getInstruments(userId));
       setRefreshTrigger((prev) => prev + 1);
     } catch (err) {
       console.error('[REFRESH ERROR]:', err);
     }
   };
+
+  const handleSignOutPress = async () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    try {
+      hydratedUserIdRef.current = null;
+      await onSignOut();
+    } finally {
+      setIsSigningOut(false);
+    }
+  };
+
+  if (!activeInstrument) {
+    return (
+      <View style={[styles.loadingContainer, { paddingTop: insets.top }]}>
+        <StatusBar barStyle="light-content" />
+        {isHydrating ? (
+          <>
+            <ActivityIndicator size="large" color="#a78bfa" />
+            <Text style={styles.loadingTitle}>Restoring your studio...</Text>
+            <Text style={styles.loadingSub}>
+              Syncing instruments, tags, and practice history.
+            </Text>
+          </>
+        ) : (
+          <>
+            <Text style={styles.loadingTitle}>No instruments synced yet</Text>
+            <Text style={styles.loadingSub}>
+              Check your connection and retry loading your profile.
+            </Text>
+            <TouchableOpacity
+              style={styles.retryButton}
+              onPress={() => void hydrateFromCloud(userId)}
+            >
+              <RefreshCw size={16} color="#ffffff" />
+              <Text style={styles.retryButtonText}>Retry Sync</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.signOutFallbackButton}
+              onPress={() => void handleSignOutPress()}
+            >
+              <Text style={styles.signOutFallbackText}>Sign out</Text>
+            </TouchableOpacity>
+          </>
+        )}
+      </View>
+    );
+  }
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
@@ -74,14 +146,35 @@ function MainApp() {
 
       {/* Header & Instrument Selector */}
       <View style={styles.header}>
-        <View style={styles.brandingRow}>
-          <View style={styles.appIconCircle}>
-            <Music size={16} color="#ffffff" />
+        <View style={styles.headerTopRow}>
+          <View style={styles.brandingRow}>
+            <View style={styles.appIconCircle}>
+              <Music size={16} color="#ffffff" />
+            </View>
+            <View style={styles.headerTextGroup}>
+              <Text style={styles.headerTitle} numberOfLines={1}>
+                Perpetual Cadence
+              </Text>
+              <Text style={styles.headerSubtitle} numberOfLines={1}>
+                {session.user.email || 'Practice Studio'}
+              </Text>
+            </View>
           </View>
-          <View>
-            <Text style={styles.headerTitle}>Cantabile</Text>
-            <Text style={styles.headerSubtitle}>Perpetual Cadence Practice</Text>
-          </View>
+
+          <TouchableOpacity
+            style={styles.signOutButton}
+            disabled={isSigningOut}
+            onPress={() => void handleSignOutPress()}
+          >
+            {isSigningOut ? (
+              <ActivityIndicator size="small" color="#a78bfa" />
+            ) : (
+              <>
+                <LogOut size={14} color="#a78bfa" />
+                <Text style={styles.signOutText}>Sign out</Text>
+              </>
+            )}
+          </TouchableOpacity>
         </View>
 
         <ScrollView
@@ -122,6 +215,7 @@ function MainApp() {
           <ScrollView contentContainerStyle={styles.scrollContent}>
             <PracticeStopwatch
               activeInstrument={activeInstrument}
+              refreshKey={refreshTrigger}
               onSessionSaved={handleDataChanged}
             />
           </ScrollView>
@@ -216,10 +310,73 @@ function MainApp() {
   );
 }
 
+function AuthGate() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+
+  useEffect(() => {
+    let isMounted = true;
+
+    supabase.auth
+      .getSession()
+      .then(({ data: { session: initialSession } }) => {
+        if (!isMounted) return;
+        db.setActiveUserId(initialSession?.user?.id ?? null);
+        setSession(initialSession);
+        setAuthReady(true);
+      })
+      .catch((err) => {
+        console.error('[AUTH RESTORE ERROR]:', err);
+        if (isMounted) setAuthReady(true);
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!isMounted) return;
+      db.setActiveUserId(nextSession?.user?.id ?? null);
+      if (event === 'SIGNED_OUT') {
+        db.clearLocalCache();
+      }
+      setSession(nextSession);
+      setAuthReady(true);
+    });
+
+    return () => {
+      isMounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const handleSignOut = async () => {
+    try {
+      await supabase.auth.signOut();
+    } finally {
+      db.clearLocalCache();
+      setSession(null);
+    }
+  };
+
+  if (!authReady) {
+    return (
+      <View style={styles.loadingContainer}>
+        <StatusBar barStyle="light-content" />
+        <ActivityIndicator size="large" color="#a78bfa" />
+      </View>
+    );
+  }
+
+  if (!session) {
+    return <AuthScreen />;
+  }
+
+  return <MainApp key={session.user.id} session={session} onSignOut={handleSignOut} />;
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
-      <MainApp />
+      <AuthGate />
     </SafeAreaProvider>
   );
 }
@@ -229,6 +386,50 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0f0a1e',
   },
+  loadingContainer: {
+    flex: 1,
+    backgroundColor: '#0f0a1e',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  loadingTitle: {
+    marginTop: 14,
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#f3f4f6',
+  },
+  loadingSub: {
+    marginTop: 6,
+    fontSize: 13,
+    color: '#9ca3af',
+    textAlign: 'center',
+  },
+  retryButton: {
+    marginTop: 18,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#6d28d9',
+    paddingVertical: 12,
+    paddingHorizontal: 20,
+    borderRadius: 12,
+  },
+  retryButtonText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  signOutFallbackButton: {
+    marginTop: 14,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+  },
+  signOutFallbackText: {
+    color: '#a78bfa',
+    fontSize: 13,
+    fontWeight: '600',
+  },
   header: {
     paddingHorizontal: 20,
     paddingTop: 8,
@@ -236,7 +437,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#251b3d',
   },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
   brandingRow: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
@@ -249,14 +457,34 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  headerTextGroup: {
+    flex: 1,
+  },
   headerTitle: {
-    fontSize: 22,
+    fontSize: 19,
     fontWeight: 'bold',
     color: '#f3f4f6',
   },
   headerSubtitle: {
     fontSize: 12,
     color: '#9ca3af',
+    maxWidth: 210,
+  },
+  signOutButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#1b132e',
+    borderWidth: 1,
+    borderColor: '#2e204d',
+  },
+  signOutText: {
+    fontSize: 12,
+    color: '#a78bfa',
+    fontWeight: '600',
   },
   instrumentBar: {
     marginTop: 14,

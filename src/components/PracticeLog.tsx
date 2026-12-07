@@ -7,10 +7,10 @@
  * Pure React Native primitives & lucide-react-native icons
  */
 
-import React from 'react';
+import React, { useState } from 'react';
 import { View, Text, FlatList, StyleSheet } from 'react-native';
 import { Clock, Tag, History, Check } from 'lucide-react-native';
-import { db, PracticeSessionWithTags } from '../database/schema';
+import { db } from '../database/schema';
 
 interface PracticeLogProps {
   instrumentId?: string;
@@ -21,6 +21,7 @@ export const PracticeLog: React.FC<PracticeLogProps> = ({
   instrumentId,
   refreshKey,
 }) => {
+  const [renderNow] = useState(() => Date.now());
   const sessions = db.getPracticeSessions(instrumentId, 30);
 
   const formatDuration = (seconds: number) => {
@@ -35,8 +36,7 @@ export const PracticeLog: React.FC<PracticeLogProps> = ({
 
   const getRelativeTime = (isoString: string) => {
     const sessionTime = new Date(isoString).getTime();
-    const now = Date.now();
-    const diffSec = Math.floor((now - sessionTime) / 1000);
+    const diffSec = Math.floor((renderNow - sessionTime) / 1000);
 
     if (diffSec < 3600) {
       const mins = Math.floor(diffSec / 60);

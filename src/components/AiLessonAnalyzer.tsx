@@ -110,10 +110,13 @@ export const AiLessonAnalyzer: React.FC<AiLessonAnalyzerProps> = ({
 
       const instId = activeInstrument?.instrument_id || (activeInstrument as any)?.instrumentId;
       const instName = activeInstrument?.name || 'Voice';
-      const instUserId = activeInstrument?.user_id || '00000000-0000-0000-0000-000000000001';
+      const instUserId = activeInstrument?.user_id || db.getActiveUserId();
 
       if (!instId) {
         throw new Error('No active instrument selected or instrument ID is missing.');
+      }
+      if (!instUserId) {
+        throw new Error('Authentication required: please sign in before analyzing lessons.');
       }
 
       console.log(`[DEBUG] 3. Starting pipeline for ${instName} (${instId}) for user ${instUserId}...`);

@@ -5,17 +5,8 @@
  */
 
 import * as DocumentPicker from 'expo-document-picker';
-import { CURRENT_USER_ID, db, FactLessonSummary } from '../database/schema';
+import { db, FactLessonSummary, generateUUID } from '../database/schema';
 import { supabase } from './supabaseClient';
-
-// Pure JS RFC 4122 v4 UUID generator (works across Hermes & Expo without crypto polyfills)
-function generateUUID(): string {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 export interface PickedAudioFile {
   name: string;
@@ -60,10 +51,10 @@ export const pickLessonAudioFile = async (): Promise<PickedAudioFile | null> => 
  * Upload Audio to Supabase Storage Bucket ('lesson-recordings')
  * Reads raw ArrayBuffer directly to avoid Android OkHttp FormData crashes.
  */
-async function uploadAudioToSupabase(file: PickedAudioFile): Promise<string> {
+async function uploadAudioToSupabase(file: PickedAudioFile, userId: string): Promise<string> {
   const timestamp = Date.now();
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const filePath = `uploads/${timestamp}_${safeName}`;
+  const filePath = `${userId}/${timestamp}_${safeName}`;
 
   console.log(`[STORAGE] Reading file as ArrayBuffer from: ${file.uri}`);
 
@@ -98,10 +89,20 @@ export async function processLessonRecording(
   userId?: string,
   onProgress?: (stage: string) => void
 ): Promise<FactLessonSummary> {
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  const effectiveUserId = user?.id || userId || db.getActiveUserId();
+  if (authError || !effectiveUserId) {
+    throw new Error('Authentication required: please sign in before analyzing a lesson.');
+  }
+
   const quota =
     typeof (db as any).getQuota === 'function'
-      ? (db as any).getQuota()
-      : { lessons_processed_this_month: 0, max_lessons_per_month: 10 };
+      ? (db as any).getQuota(effectiveUserId)
+      : { lessons_processed_this_month: 0, max_lessons_per_month: 4 };
 
   if (quota.lessons_processed_this_month >= quota.max_lessons_per_month) {
     throw new Error(
@@ -109,15 +110,13 @@ export async function processLessonRecording(
     );
   }
 
-  const effectiveUserId = userId || CURRENT_USER_ID || '00000000-0000-0000-0000-000000000001';
-
-  // 1. Upload to Supabase Storage
+  // 1. Upload to Supabase Storage under user-scoped directory
   if (onProgress) onProgress('Uploading audio to Supabase Storage...');
   console.log('[PIPELINE STEP 1] Uploading audio...');
-  const uploadedPath = await uploadAudioToSupabase(file);
+  const uploadedPath = await uploadAudioToSupabase(file, effectiveUserId);
   console.log('[PIPELINE STEP 1 COMPLETE] File path:', uploadedPath);
 
-  // 2. Invoke Cloud Edge Function
+  // 2. Invoke Cloud Edge Function (identity derived server-side from JWT)
   if (onProgress) onProgress('Transcribing & analyzing with Gemini in cloud...');
   console.log(`[PIPELINE STEP 2] Calling supabase.functions.invoke('process-lesson-audio')...`);
 
@@ -126,7 +125,6 @@ export async function processLessonRecording(
       filePath: uploadedPath,
       instrumentName,
       instrumentId,
-      userId: effectiveUserId,
     },
   });
 
@@ -168,6 +166,8 @@ export async function processLessonRecording(
   const validUuid = generateUUID();
 
   const summary = db.recordLessonSummary({
+    user_id: effectiveUserId,
+    lesson_id: validUuid,
     instrument_id: instrumentId,
     lesson_date: today,
     areas_of_growth: areasOfGrowth,
@@ -210,19 +210,18 @@ export async function processLessonRecording(
     }
     // ... rest of step 4 remains intact
 
-// Dual-write suggested tags into cloud dim_tags without duplicates
+    // Sync authoritative cloud quota & staged tags back down to SQLite
     if (suggestedFocusTags.length > 0) {
-      // 1. Fetch existing tags for this instrument from Supabase
       const { data: existingTags } = await supabase
         .from('dim_tags')
         .select('tag_name')
-        .eq('instrument_id', instrumentId);
+        .eq('instrument_id', instrumentId)
+        .or(`user_id.eq.${effectiveUserId},user_id.is.null`);
 
       const existingSet = new Set(
         (existingTags || []).map((t) => t.tag_name.trim().toLowerCase())
       );
 
-      // 2. Filter out any tag that already exists
       const newTagPayloads: any[] = [];
       for (const tagRaw of suggestedFocusTags) {
         const words = String(tagRaw).trim().split(/\s+/).slice(0, 2);
@@ -243,7 +242,6 @@ export async function processLessonRecording(
         }
       }
 
-      // 3. Insert only the truly new tags
       if (newTagPayloads.length > 0) {
         const { error: tagError } = await supabase
           .from('dim_tags')
@@ -254,10 +252,11 @@ export async function processLessonRecording(
         } else {
           console.log(`[SUPABASE TAG SUCCESS] Staged ${newTagPayloads.length} new unique tags.`);
         }
-      } else {
-        console.log('[SUPABASE TAG INFO] All suggested tags already exist. Skipping insert.');
       }
     }
+
+    await db.syncQuotaFromCloud(effectiveUserId);
+    await db.syncTagsFromCloud(effectiveUserId);
   } catch (cloudErr) {
     console.error('[CLOUD DUAL-WRITE UNCAUGHT EXCEPTION]:', cloudErr);
   }

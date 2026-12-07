@@ -12,44 +12,91 @@ const SYSTEM_PROMPT = `You are an expert music pedagogue and data extraction eng
   "suggested_focus_tags": ["string (max 2 words, Title Case)"]
 }`;
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+};
+
+function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-      },
-    });
+    return new Response("ok", { headers: CORS_HEADERS });
   }
 
-  try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_ANON_KEY")!;
-    const geminiApiKey = Deno.env.get("GEMINI_API_KEY")!;
+  let supabase: ReturnType<typeof createClient> | null = null;
+  let verifiedFilePath: string | null = null;
 
+  try {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
+
+    if (!supabaseUrl || !serviceRoleKey) {
+      throw new Error("Supabase URL or SUPABASE_SERVICE_ROLE_KEY is not configured.");
+    }
     if (!geminiApiKey) {
       throw new Error("GEMINI_API_KEY is not configured in Supabase secrets.");
     }
 
-    const supabase = createClient(supabaseUrl, supabaseKey);
-    const body = await req.json();
-    const { filePath, instrumentName, instrumentId, userId } = body;
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse({ error: "Missing Authorization header" }, 401);
+    }
 
-    const targetUserId = userId || "00000000-0000-0000-0000-000000000001";
-    console.log(`[STREAMING INGEST] file=${filePath}, instrument=${instrumentName}`);
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    if (!token) {
+      return jsonResponse({ error: "Missing bearer token" }, 401);
+    }
+
+    supabase = createClient(supabaseUrl, serviceRoleKey);
+
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(token);
+
+    if (authError || !user) {
+      return jsonResponse({ error: "Unauthorized user token" }, 401);
+    }
+
+    const verifiedUserId = user.id;
+
+    const body = await req.json();
+    const { filePath, instrumentName, instrumentId } = body;
+
+    if (!filePath || typeof filePath !== "string" || !filePath.startsWith(`${verifiedUserId}/`)) {
+      return jsonResponse({ error: "Forbidden: filePath must be scoped to the authenticated user" }, 403);
+    }
+    verifiedFilePath = filePath;
+
+    if (!instrumentId || typeof instrumentId !== "string") {
+      return jsonResponse({ error: "Missing instrumentId" }, 400);
+    }
+
+    console.log(`[STREAMING INGEST] user=${verifiedUserId}, file=${filePath}, instrument=${instrumentName}`);
 
     // 1. Quota Check
-    const { data: quota } = await supabase
+    const { data: quota, error: quotaErr } = await supabase
       .from("user_quotas")
       .select("*")
-      .eq("user_id", targetUserId)
+      .eq("user_id", verifiedUserId)
       .maybeSingle();
 
+    if (quotaErr) {
+      throw new Error(`Quota lookup failed: ${quotaErr.message}`);
+    }
+
     if (quota && quota.lessons_processed_this_month >= quota.max_lessons_per_month) {
-      return new Response(JSON.stringify({ error: "QUOTA_EXCEEDED" }), {
-        status: 402,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-      });
+      return jsonResponse({ error: "QUOTA_EXCEEDED" }, 402);
     }
 
     // 2. Generate a Signed URL (0MB RAM Allocation)
@@ -166,56 +213,69 @@ Deno.serve(async (req) => {
       };
     }
 
-    // 5. Stage Tags in dim_tags
+    // 5. Stage unique tags in dim_tags for the verified user
     if (analysis.suggested_focus_tags && Array.isArray(analysis.suggested_focus_tags)) {
+      const { data: existingTags } = await supabase
+        .from("dim_tags")
+        .select("tag_name")
+        .eq("instrument_id", instrumentId)
+        .or(`user_id.eq.${verifiedUserId},user_id.is.null`);
+
+      const existingSet = new Set(
+        (existingTags || []).map((t: { tag_name: string }) => t.tag_name.trim().toLowerCase())
+      );
+
       for (const rawTag of analysis.suggested_focus_tags) {
-        const titleCase = rawTag
+        const titleCase = String(rawTag)
           .trim()
           .split(/\s+/)
           .slice(0, 2)
           .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
           .join(" ");
 
-        if (titleCase.length > 0) {
-          await supabase.from("dim_tags").insert({
-            user_id: targetUserId,
+        if (titleCase.length > 0 && !existingSet.has(titleCase.toLowerCase())) {
+          existingSet.add(titleCase.toLowerCase());
+          const { error: tagInsertErr } = await supabase.from("dim_tags").insert({
+            user_id: verifiedUserId,
             instrument_id: instrumentId,
             tag_name: titleCase,
             tag_type: "Technique Focus",
             status: "staged",
             source: "lesson_extracted",
           });
+          if (tagInsertErr) {
+            console.warn(`[TAG STAGE WARNING]: ${tagInsertErr.message}`);
+          }
         }
       }
     }
 
     // 6. Increment Quota
     if (quota) {
-      await supabase
+      const { error: quotaUpdateErr } = await supabase
         .from("user_quotas")
         .update({ lessons_processed_this_month: quota.lessons_processed_this_month + 1 })
-        .eq("user_id", targetUserId);
+        .eq("user_id", verifiedUserId);
+
+      if (quotaUpdateErr) {
+        console.error(`[QUOTA UPDATE ERROR]: ${quotaUpdateErr.message}`);
+      }
     }
 
-    // 7. Ephemeral Cleanup
-    await supabase.storage.from("lesson-recordings").remove([filePath]);
-
-    // 8. Direct Synchronous Response
-    return new Response(JSON.stringify({ analysis }), {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*",
-      },
-    });
+    // 7. Direct Synchronous Response
+    return jsonResponse({ analysis }, 200);
   } catch (err: any) {
     console.error("[FUNCTION ERROR]:", err);
-    return new Response(JSON.stringify({ error: err.message || String(err) }), {
-      status: 500,
-      headers: {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*",
-      },
-    });
+    return jsonResponse({ error: err.message || String(err) }, 500);
+  } finally {
+    // 8. Guaranteed Ephemeral Cleanup
+    if (supabase && verifiedFilePath) {
+      const { error: removeErr } = await supabase.storage
+        .from("lesson-recordings")
+        .remove([verifiedFilePath]);
+      if (removeErr) {
+        console.warn(`[STORAGE CLEANUP WARNING]: ${removeErr.message}`);
+      }
+    }
   }
 });
