@@ -291,24 +291,6 @@ export class CantabileDatabase {
           `ALTER TABLE fact_teacher_comments ADD COLUMN user_id TEXT NOT NULL DEFAULT '';`
         );
       }
-
-      // Seed global instrument catalog (non-user-specific)
-      const nowIso = new Date().toISOString();
-      this.db.runSync(
-        `INSERT OR IGNORE INTO dim_instruments (instrument_id, name, family, created_at)
-         VALUES
-           (?, 'Voice', 'Vocal', ?),
-           (?, 'Piano', 'Keyboard', ?),
-           (?, 'Oboe', 'Woodwind', ?);`,
-        [
-          DEFAULT_INSTRUMENT_IDS.VOICE,
-          nowIso,
-          DEFAULT_INSTRUMENT_IDS.PIANO,
-          nowIso,
-          DEFAULT_INSTRUMENT_IDS.OBOE,
-          nowIso,
-        ]
-      );
     } catch (err) {
       console.error('[CRITICAL SQLITE INIT CRASH]:', err);
     }
@@ -330,9 +312,9 @@ export class CantabileDatabase {
   }
 
   /** Hydrates global dim_instruments and user_instrument_state from Supabase for the active user */
-  public async syncInstrumentsAndStateFromCloud(userId?: string): Promise<void> {
+  public async syncInstrumentsAndStateFromCloud(userId?: string): Promise<{ error?: string }> {
     const uid = this.resolveUserId(userId);
-    if (!uid) return;
+    if (!uid) return { error: 'Not signed in.' };
 
     try {
       const { data: cloudInstruments, error: instErr } = await supabase
@@ -341,27 +323,49 @@ export class CantabileDatabase {
 
       if (instErr) {
         console.error('[SUPABASE INSTRUMENT SYNC ERROR]:', instErr.message);
-        return;
+        return { error: instErr.message };
       }
 
       if (cloudInstruments && cloudInstruments.length > 0) {
-        this.db.withTransactionSync(() => {
-          for (const inst of cloudInstruments) {
-            this.db.runSync(
-              `INSERT INTO dim_instruments (instrument_id, name, family, created_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(instrument_id) DO UPDATE SET
-                 name = excluded.name,
-                 family = excluded.family;`,
-              [
-                inst.instrument_id,
-                inst.name,
-                inst.family ?? null,
-                inst.created_at || new Date().toISOString(),
-              ]
-            );
-          }
-        });
+        this.db.execSync(`PRAGMA foreign_keys = OFF;`);
+        try {
+          this.db.withTransactionSync(() => {
+            for (const inst of cloudInstruments) {
+              const byName = this.db.getFirstSync<{ instrument_id: string }>(
+                `SELECT instrument_id FROM dim_instruments WHERE name = ?;`,
+                [inst.name]
+              );
+              if (byName && byName.instrument_id !== inst.instrument_id) {
+                const oldId = byName.instrument_id;
+                const newId = inst.instrument_id;
+                this.db.runSync(`UPDATE OR IGNORE user_instrument_state SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`DELETE FROM user_instrument_state WHERE instrument_id = ?;`, [oldId]);
+                this.db.runSync(`UPDATE dim_tags SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`UPDATE dim_repertoire SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`UPDATE fact_practice_sessions SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`UPDATE fact_lesson_summaries SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`UPDATE fact_teacher_comments SET instrument_id = ? WHERE instrument_id = ?;`, [newId, oldId]);
+                this.db.runSync(`DELETE FROM dim_instruments WHERE instrument_id = ?;`, [oldId]);
+              }
+
+              this.db.runSync(
+                `INSERT INTO dim_instruments (instrument_id, name, family, created_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(instrument_id) DO UPDATE SET
+                   name = excluded.name,
+                   family = excluded.family;`,
+                [
+                  inst.instrument_id,
+                  inst.name,
+                  inst.family ?? null,
+                  inst.created_at || new Date().toISOString(),
+                ]
+              );
+            }
+          });
+        } finally {
+          this.db.execSync(`PRAGMA foreign_keys = ON;`);
+        }
       }
 
       const { data: cloudStates, error: stateErr } = await supabase
@@ -371,7 +375,7 @@ export class CantabileDatabase {
 
       if (stateErr) {
         console.error('[SUPABASE INSTRUMENT STATE SYNC ERROR]:', stateErr.message);
-        return;
+        return { error: stateErr.message };
       }
 
       if (cloudStates && cloudStates.length > 0) {
@@ -403,8 +407,12 @@ export class CantabileDatabase {
           }
         });
       }
-    } catch (err) {
+
+      return {};
+    } catch (err: any) {
+      const message = err?.message || String(err);
       console.error('[CLOUD INSTRUMENT SYNC EXCEPTION]:', err);
+      return { error: message };
     }
   }
 
@@ -474,12 +482,14 @@ export class CantabileDatabase {
     }
   }
 
-  public async syncTagsFromCloud(userId?: string): Promise<void> {
+  public async syncTagsFromCloud(userId?: string, skipInstrumentSync = false): Promise<void> {
     const uid = this.resolveUserId(userId);
     if (!uid) return;
 
     try {
-      await this.syncInstrumentsAndStateFromCloud(uid);
+      if (!skipInstrumentSync) {
+        await this.syncInstrumentsAndStateFromCloud(uid);
+      }
 
       const { data, error } = await supabase
         .from('dim_tags')
@@ -631,14 +641,143 @@ export class CantabileDatabase {
   }
 
   /** Hydrates all user-scoped tables in FK-safe dependency order */
-  public async syncAllFromCloud(userId?: string): Promise<void> {
+  public async syncAllFromCloud(userId?: string): Promise<{ error?: string }> {
     const uid = this.resolveUserId(userId);
-    if (!uid) return;
+    if (!uid) return { error: 'Not signed in.' };
 
-    await this.syncTagsFromCloud(uid);
+    const instResult = await this.syncInstrumentsAndStateFromCloud(uid);
+    await this.syncTagsFromCloud(uid, true);
     await this.syncPracticeSessionsFromCloud(undefined, uid);
     await this.syncLessonSummariesFromCloud(uid);
     await this.syncQuotaFromCloud(uid);
+    return instResult;
+  }
+
+  // Global Instrument Catalog (all available instruments)
+  public getCatalogInstruments(): GlobalInstrument[] {
+    try {
+      return this.db.getAllSync<GlobalInstrument>(
+        `SELECT * FROM dim_instruments ORDER BY COALESCE(family, 'Other') ASC, name ASC;`
+      );
+    } catch (err) {
+      console.error('[DB ERROR getCatalogInstruments]:', err);
+      return [];
+    }
+  }
+
+  /** Saves user's selected instruments to Supabase user_instrument_state & local SQLite (preserves XP) */
+  public async saveUserInstruments(
+    instrumentIds: string[],
+    userId?: string
+  ): Promise<DimInstrument[]> {
+    const uid = this.requireUserId(userId);
+    const uniqueIds = Array.from(new Set(instrumentIds));
+    if (uniqueIds.length === 0) {
+      throw new Error('Select at least 1 instrument to continue.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const selectedSet = new Set(uniqueIds);
+    const catalogById = new Map(
+      this.getCatalogInstruments().map((inst) => [inst.instrument_id, inst])
+    );
+
+    const { data: existingCloud, error: fetchErr } = await supabase
+      .from('user_instrument_state')
+      .select('instrument_id, is_active')
+      .eq('user_id', uid);
+
+    if (fetchErr) {
+      throw new Error(`Failed to check instrument state: ${fetchErr.message}`);
+    }
+
+    const existingMap = new Map(
+      (existingCloud || []).map((row) => [row.instrument_id as string, Boolean(row.is_active)])
+    );
+
+    const toInsert = uniqueIds.filter((id) => !existingMap.has(id));
+    const toActivate = uniqueIds.filter((id) => existingMap.get(id) === false);
+    const toDeactivate = (existingCloud || [])
+      .filter((row) => row.is_active && !selectedSet.has(row.instrument_id))
+      .map((row) => row.instrument_id as string);
+
+    if (toInsert.length > 0) {
+      const insertPayloads = toInsert.map((instrumentId) => {
+        const inst = catalogById.get(instrumentId);
+        return {
+          user_id: uid,
+          instrument_id: instrumentId,
+          target_days_rolling_week: inst?.name === 'Voice' ? 4 : 3,
+          current_xp: 0,
+          current_level: 1,
+          is_active: true,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+      });
+
+      const { error: insertErr } = await supabase
+        .from('user_instrument_state')
+        .insert(insertPayloads);
+
+      if (insertErr) {
+        throw new Error(`Failed to save instruments: ${insertErr.message}`);
+      }
+    }
+
+    if (toActivate.length > 0) {
+      const { error: actErr } = await supabase
+        .from('user_instrument_state')
+        .update({ is_active: true, updated_at: nowIso })
+        .eq('user_id', uid)
+        .in('instrument_id', toActivate);
+
+      if (actErr) {
+        throw new Error(`Failed to activate instruments: ${actErr.message}`);
+      }
+    }
+
+    if (toDeactivate.length > 0) {
+      const { error: deactErr } = await supabase
+        .from('user_instrument_state')
+        .update({ is_active: false, updated_at: nowIso })
+        .eq('user_id', uid)
+        .in('instrument_id', toDeactivate);
+
+      if (deactErr) {
+        throw new Error(`Failed to update instruments: ${deactErr.message}`);
+      }
+    }
+
+    // Mirror to local SQLite
+    this.db.withTransactionSync(() => {
+      for (const instrumentId of uniqueIds) {
+        const inst = catalogById.get(instrumentId);
+        const defaultTarget = inst?.name === 'Voice' ? 4 : 3;
+        this.db.runSync(
+          `INSERT INTO user_instrument_state (
+             user_id, instrument_id, target_days_rolling_week,
+             current_xp, current_level, is_active, created_at, updated_at
+           ) VALUES (?, ?, ?, 0, 1, 1, ?, ?)
+           ON CONFLICT(user_id, instrument_id) DO UPDATE SET
+             is_active = 1,
+             updated_at = excluded.updated_at;`,
+          [uid, instrumentId, defaultTarget, nowIso, nowIso]
+        );
+      }
+
+      if (toDeactivate.length > 0) {
+        for (const instrumentId of toDeactivate) {
+          this.db.runSync(
+            `UPDATE user_instrument_state SET is_active = 0, updated_at = ?
+             WHERE user_id = ? AND instrument_id = ?;`,
+            [nowIso, uid, instrumentId]
+          );
+        }
+      }
+    });
+
+    return this.getInstruments(uid);
   }
 
   // Dimension: Instruments (joined with user_instrument_state)

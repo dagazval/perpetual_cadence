@@ -4,7 +4,7 @@ import {
   BookOpen,
   LogOut,
   Music,
-  RefreshCw,
+  Plus,
   Timer,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -24,6 +24,7 @@ import {
 
 import { AiLessonAnalyzer } from './components/AiLessonAnalyzer';
 import { AuthScreen } from './components/AuthScreen';
+import { InstrumentPickerScreen } from './components/InstrumentPickerScreen';
 import { PracticeLog } from './components/PracticeLog';
 import { PracticeStopwatch } from './components/PracticeStopwatch';
 import { RollingConsistencyCard } from './components/RollingConsistencyCard';
@@ -46,6 +47,9 @@ function MainApp({ session, onSignOut }: MainAppProps) {
     return db.getInstruments(userId);
   });
   const [isHydrating, setIsHydrating] = useState<boolean>(false);
+  const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(false);
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [isManagingInstruments, setIsManagingInstruments] = useState<boolean>(false);
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
   const [activeInstrumentId, setActiveInstrumentId] = useState<string>(
     instruments[0]?.instrument_id || DEFAULT_INSTRUMENT_IDS.VOICE
@@ -55,9 +59,13 @@ function MainApp({ session, onSignOut }: MainAppProps) {
 
   const hydrateFromCloud = useCallback(async (uid: string) => {
     setIsHydrating(true);
+    setHydrationError(null);
     try {
       db.setActiveUserId(uid);
-      await db.syncAllFromCloud(uid);
+      const { error: instSyncErr } = await db.syncAllFromCloud(uid);
+      if (instSyncErr) {
+        setHydrationError(instSyncErr);
+      }
       const updated = db.getInstruments(uid);
       setInstruments(updated);
       setActiveInstrumentId((prev) =>
@@ -66,10 +74,12 @@ function MainApp({ session, onSignOut }: MainAppProps) {
           : updated[0]?.instrument_id || DEFAULT_INSTRUMENT_IDS.VOICE
       );
       setRefreshTrigger((prev) => prev + 1);
-    } catch (err) {
+    } catch (err: any) {
       console.error('[CLOUD HYDRATION ERROR]:', err);
+      setHydrationError(err?.message || 'Failed to sync with Supabase.');
     } finally {
       setIsHydrating(false);
+      setHasSyncedOnce(true);
     }
   }, []);
 
@@ -103,40 +113,40 @@ function MainApp({ session, onSignOut }: MainAppProps) {
     }
   };
 
-  if (!activeInstrument) {
+  if (!activeInstrument && (isHydrating || !hasSyncedOnce)) {
     return (
       <View style={[styles.loadingContainer, { paddingTop: insets.top }]}>
         <StatusBar barStyle="light-content" />
-        {isHydrating ? (
-          <>
-            <ActivityIndicator size="large" color="#a78bfa" />
-            <Text style={styles.loadingTitle}>Restoring your studio...</Text>
-            <Text style={styles.loadingSub}>
-              Syncing instruments, tags, and practice history.
-            </Text>
-          </>
-        ) : (
-          <>
-            <Text style={styles.loadingTitle}>No instruments synced yet</Text>
-            <Text style={styles.loadingSub}>
-              Check your connection and retry loading your profile.
-            </Text>
-            <TouchableOpacity
-              style={styles.retryButton}
-              onPress={() => void hydrateFromCloud(userId)}
-            >
-              <RefreshCw size={16} color="#ffffff" />
-              <Text style={styles.retryButtonText}>Retry Sync</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.signOutFallbackButton}
-              onPress={() => void handleSignOutPress()}
-            >
-              <Text style={styles.signOutFallbackText}>Sign out</Text>
-            </TouchableOpacity>
-          </>
-        )}
+        <ActivityIndicator size="large" color="#a78bfa" />
+        <Text style={styles.loadingTitle}>Restoring your studio...</Text>
+        <Text style={styles.loadingSub}>
+          Syncing instruments, tags, and practice history.
+        </Text>
       </View>
+    );
+  }
+
+  if (!activeInstrument || isManagingInstruments) {
+    return (
+      <InstrumentPickerScreen
+        userId={userId}
+        userEmail={session.user.email}
+        initialSelectedIds={instruments.map((inst) => inst.instrument_id)}
+        allowCancel={instruments.length > 0}
+        initialError={hydrationError}
+        onConfirmed={(updatedInstruments) => {
+          setInstruments(updatedInstruments);
+          setActiveInstrumentId((prev) =>
+            updatedInstruments.some((inst) => inst.instrument_id === prev)
+              ? prev
+              : updatedInstruments[0]?.instrument_id || DEFAULT_INSTRUMENT_IDS.VOICE
+          );
+          setIsManagingInstruments(false);
+          setRefreshTrigger((prev) => prev + 1);
+        }}
+        onCancel={() => setIsManagingInstruments(false)}
+        onSignOut={handleSignOutPress}
+      />
     );
   }
 
@@ -205,6 +215,13 @@ function MainApp({ session, onSignOut }: MainAppProps) {
               </TouchableOpacity>
             );
           })}
+          <TouchableOpacity
+            onPress={() => setIsManagingInstruments(true)}
+            style={styles.manageInstrumentsPill}
+          >
+            <Plus size={13} color="#a78bfa" />
+            <Text style={styles.manageInstrumentsText}>Instruments</Text>
+          </TouchableOpacity>
         </ScrollView>
       </View>
 
@@ -405,31 +422,6 @@ const styles = StyleSheet.create({
     color: '#9ca3af',
     textAlign: 'center',
   },
-  retryButton: {
-    marginTop: 18,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#6d28d9',
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-    borderRadius: 12,
-  },
-  retryButtonText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  signOutFallbackButton: {
-    marginTop: 14,
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-  },
-  signOutFallbackText: {
-    color: '#a78bfa',
-    fontSize: 13,
-    fontWeight: '600',
-  },
   header: {
     paddingHorizontal: 20,
     paddingTop: 8,
@@ -513,6 +505,23 @@ const styles = StyleSheet.create({
   instrumentPillTextActive: {
     color: '#ffffff',
     fontWeight: '700',
+  },
+  manageInstrumentsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 20,
+    backgroundColor: '#150d2a',
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: '#4c1d95',
+  },
+  manageInstrumentsText: {
+    fontSize: 12,
+    color: '#a78bfa',
+    fontWeight: '600',
   },
   content: {
     flex: 1,
