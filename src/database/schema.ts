@@ -612,7 +612,7 @@ public recordSession(data: {
 
     const minutes = Math.floor(data.duration_seconds / 60);
     const xpEarned = minutes * 10;
-    const sessionId = `sess-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const sessionId = generateUUID(); // <-- Valid RFC 4122 UUID for Postgres
     const nowIso = new Date().toISOString();
 
     const session: FactPracticeSession = {
@@ -671,7 +671,7 @@ public recordSession(data: {
       }
     });
 
-    // 2. Dual-write to Supabase (supplying user_id explicitly)
+// 2. Dual-write to Supabase (supplying user_id explicitly)
     try {
       supabase
         .from('fact_practice_sessions')
@@ -687,15 +687,16 @@ public recordSession(data: {
           sync_status: 'synced',
           created_at: nowIso,
         })
-        .then(({ error }) => {
+        .select()
+        .then(({ data: inserted, error }) => {
           if (error) {
-            console.warn('[SUPABASE PRACTICE SYNC WARNING]:', error.message);
+            console.error('[SUPABASE PRACTICE INSERT REJECTED]:', error.message, JSON.stringify(error));
           } else {
-            console.log(`[SUPABASE PRACTICE SYNC SUCCESS]: Saved session ${sessionId}`);
+            console.log(`[SUPABASE PRACTICE SYNC SUCCESS]: Saved session ${sessionId}`, inserted);
           }
         });
     } catch (err) {
-      console.warn('[SUPABASE SYNC DISPATCH FAILED]:', err);
+      console.error('[SUPABASE SYNC DISPATCH FAILED]:', err);
     }
 
     return { session, xpEarned };
